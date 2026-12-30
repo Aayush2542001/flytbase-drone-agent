@@ -45,12 +45,16 @@ st.markdown(
         font-size: .73rem; font-weight: 700; }
     .hero h1 { margin: .25rem 0 .35rem; font-size: 2rem; }
     .hero p { color: #b6c8d2; margin: 0; }
+    .hero h1, .hero p { color: #e7edf3; }
+    [data-testid="stAppViewContainer"] { color: #e7edf3; }
+    [data-testid="stSidebar"] { color: #e7edf3; }
     .alert-card {
         padding: 1rem 1.1rem; border: 1px solid #6d4a39; border-left: 4px solid #ff9a67;
         background: #241e1b; border-radius: 12px; margin: .5rem 0;
+        color: #f3e7dd;
     }
     .soft-card { padding: .8rem 1rem; border: 1px solid #273744; border-radius: 12px;
-        background: #111c26; margin: .35rem 0; }
+        background: #111c26; margin: .35rem 0; color: #e7edf3; }
     .muted { color: #91a2ae; font-size: .88rem; }
     </style>
     """,
