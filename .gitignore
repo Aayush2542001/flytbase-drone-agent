@@ -6,3 +6,5 @@ __pycache__/
 *.py[cod]
 *.db
 data/
+Drone videos/
+.DS_Store
