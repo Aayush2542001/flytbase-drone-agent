@@ -277,7 +277,10 @@ def video_source_panel() -> None:
         else:
             st.session_state.video_source_cache = None
     else:
-        video_column, analyze_column = st.columns([5, 1])
+        video_column, analyze_column = st.columns(
+            [5, 1],
+            vertical_alignment="bottom",
+        )
         try:
             dataset_root = video_sources.get_sample_videos_root()
             catalog = get_sample_video_catalog(str(dataset_root))
