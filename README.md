@@ -37,7 +37,8 @@ filename. This avoids displaying every recording in one long list. Override
 the default paths with `DCSASS_DATASET_PATH` or `ANOMALY_VIDEOS_PATH`. The
 datasets are local and ignored by Git; they are not copied into the repository.
 For Streamlit Community Cloud, make the required dataset available to that
-runtime.
+runtime. If the hosting runtime cannot transcode a browser preview, the app
+retains the original video for analysis and warns that playback may be unavailable.
 
 DCSASS recordings are assembled from numerically ordered segments (for example
 `_0`, `_1`, `_2`). Anomaly collection files are standalone videos in category

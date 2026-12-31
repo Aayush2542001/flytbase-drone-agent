@@ -163,16 +163,37 @@ def get_cached_video_source(
 ) -> tuple[bytes, bytes]:
     cached_source = st.session_state.video_source_cache
     if cached_source and cached_source["key"] == source_key:
+        if cached_source.get("preview_fallback"):
+            st.warning(
+                "This server could not transcode the video preview. The original "
+                "video is available for analysis, though browser playback may not work."
+            )
         return cached_source["video"], cached_source["preview"]
 
     with st.spinner("Loading video…"):
         video_bytes = load_video()
-        preview_bytes = create_browser_preview(video_bytes, filename)
+        preview_fallback = False
+        try:
+            preview_bytes = create_browser_preview(video_bytes, filename)
+        except ValueError as exc:
+            logger.warning(
+                "Could not transcode the browser preview for %s; using original video: %s",
+                filename,
+                exc,
+            )
+            preview_bytes = video_bytes
+            preview_fallback = True
     st.session_state.video_source_cache = {
         "key": source_key,
         "video": video_bytes,
         "preview": preview_bytes,
+        "preview_fallback": preview_fallback,
     }
+    if preview_fallback:
+        st.warning(
+            "This server could not transcode the video preview. The original video "
+            "is available for analysis, though browser playback may not work."
+        )
     return video_bytes, preview_bytes
 
 

@@ -86,7 +86,11 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
         ]
 
     monkeypatch.setattr(video_sources, "prepare_uploaded_video", prepare_video)
-    monkeypatch.setattr(vision, "create_browser_preview", lambda *_args: b"preview")
+
+    def fail_preview_transcode(*_args):
+        raise ValueError("H.264 encoding is unavailable.")
+
+    monkeypatch.setattr(vision, "create_browser_preview", fail_preview_transcode)
     monkeypatch.setattr(vision, "get_video_duration", lambda *_args: 3.0)
     monkeypatch.setattr(vision, "analyze_video", analyze_selected_video)
     monkeypatch.setattr(
@@ -116,6 +120,11 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     assert preparation_calls == [
         (b"selected-file-bytes", "RoadAccidents032_x264.mp4", 60)
     ]
+    assert any(
+        "original video is available for analysis" in item.value
+        for item in app.warning
+    )
+    assert not app.error
     assert len(app.get("video")) == 1
     analyze_button = next(button for button in app.button if button.label == "Analyze")
     assert not analyze_button.disabled
