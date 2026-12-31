@@ -45,6 +45,16 @@ def test_sample_browser_is_the_default_video_source():
     assert app.button[0].disabled
 
 
+def test_src_package_resolves_sample_video_helpers_from_workspace():
+    import src
+
+    assert Path(src.__file__).resolve() == PROJECT_ROOT / "src" / "__init__.py"
+    assert video_sources.__file__ == str(
+        PROJECT_ROOT / "src" / "drone_security" / "video_sources.py"
+    )
+    assert callable(video_sources.get_sample_videos_root)
+
+
 def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     st.cache_data.clear()
     preparation_calls = []
