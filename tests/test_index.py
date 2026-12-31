@@ -53,7 +53,7 @@ def test_index_searches_by_text_and_time_range():
     assert all(row["location"] == "North perimeter" for row in results)
 
 
-def test_index_replaces_prior_patrol_instead_of_duplicating_frames():
+def test_index_replaces_prior_frame_samples_instead_of_duplicating_them():
     index = FrameIndex()
     frames = example_frames()
     index.replace_frames(frames)

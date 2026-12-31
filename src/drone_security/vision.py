@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import re
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -19,14 +21,25 @@ from google import genai
 from PIL import Image
 
 
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+logger = logging.getLogger(__name__)
+
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-helium")
 FILE_PROCESSING_TIMEOUT_SECONDS = 300
 INTERACTION_TIMEOUT_SECONDS = 900
 POLL_INTERVAL_SECONDS = 2
+FRAME_ANALYSIS_BATCH_SIZE = 4
+FRAME_ANALYSIS_MAX_WORKERS = 3
+VIDEO_MIME_TYPES = {
+    ".avi": "video/x-msvideo",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".mp4": "video/mp4",
+}
 
 VIDEO_ANALYSIS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "summary": {"type": "string"},
         "events": {
             "type": "array",
             "items": {
@@ -34,6 +47,10 @@ VIDEO_ANALYSIS_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "event_id": {"type": "string"},
                     "event_type": {"type": "string"},
+                    "classification": {
+                        "type": "string",
+                        "enum": ["normal", "alert"],
+                    },
                     "object_category": {"type": "string"},
                     "description": {"type": "string"},
                     "first_observed_seconds": {"type": "number"},
@@ -50,6 +67,7 @@ VIDEO_ANALYSIS_SCHEMA: dict[str, Any] = {
                 "required": [
                     "event_id",
                     "event_type",
+                    "classification",
                     "object_category",
                     "description",
                     "first_observed_seconds",
@@ -62,46 +80,25 @@ VIDEO_ANALYSIS_SCHEMA: dict[str, Any] = {
                 ],
             },
         },
-        "frame_observations": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "timestamp_seconds": {"type": "number"},
-                    "description": {"type": "string"},
-                    "objects": {"type": "array", "items": {"type": "string"}},
-                    "activity": {"type": "string"},
-                    "confidence": {"type": "number"},
-                    "event_ids": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": [
-                    "timestamp_seconds",
-                    "description",
-                    "objects",
-                    "activity",
-                    "confidence",
-                    "event_ids",
-                ],
-            },
-        },
     },
-    "required": ["events", "frame_observations"],
+    "required": ["summary", "events"],
 }
 
 
-def extract_video_frames(
-    video_bytes: bytes,
-    filename: str,
-    *,
-    sample_every_seconds: float = 2.0,
-    max_frames: int = 12,
-) -> list[dict[str, Any]]:
-    """Sample a video at regular intervals and return JPEG frames with offsets."""
-    suffix = f".{filename.rsplit('.', 1)[-1]}" if "." in filename else ".mp4"
-    if suffix not in {".mp4", ".mov", ".avi", ".mkv"}:
-        suffix = ".mp4"
-    if sample_every_seconds <= 0 or max_frames <= 0:
-        raise ValueError("Sampling interval and maximum frame count must be positive.")
+def _video_suffix(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    return (
+        suffix
+        if suffix in {".mp4", ".mov", ".avi", ".mkv", ".mpg", ".mpeg"}
+        else ".mp4"
+    )
+
+
+def get_video_duration(video_bytes: bytes, filename: str) -> float:
+    """Read the video duration without extracting or storing frame descriptions."""
+    if not video_bytes:
+        raise ValueError("The selected video is empty.")
+    suffix = _video_suffix(filename)
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix) as temporary_file:
             temporary_file.write(video_bytes)
@@ -114,38 +111,87 @@ def extract_video_frames(
             fps = capture.get(cv2.CAP_PROP_FPS)
             frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
             duration_seconds = frame_count / fps if fps and fps > 0 else 0
+            capture.release()
+    except cv2.error as exc:
+        raise ValueError(f"Unable to decode the uploaded video: {exc}") from exc
+
+    if duration_seconds <= 0:
+        raise ValueError("Could not determine the video duration or frame rate.")
+    return duration_seconds
+
+
+def regular_sample_offsets(
+    duration_seconds: float,
+    interval_seconds: float = 5.0,
+) -> list[float]:
+    """Return regular video offsets before the clip end, including offset zero."""
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("Video duration must be a positive finite number.")
+    if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+        raise ValueError("Frame sampling interval must be a positive finite number.")
+    sample_count = math.ceil(duration_seconds / interval_seconds)
+    return [
+        round(index * interval_seconds, 3)
+        for index in range(sample_count)
+    ]
+
+
+def extract_video_frames(
+    video_bytes: bytes,
+    filename: str,
+    *,
+    offsets_seconds: list[float],
+) -> list[dict[str, Any]]:
+    """Extract JPEG thumbnails at the requested video offsets."""
+    if not offsets_seconds:
+        return []
+    if not video_bytes:
+        raise ValueError("The selected video is empty.")
+    offsets = sorted({round(float(offset), 3) for offset in offsets_seconds})
+    if any(not math.isfinite(offset) or offset < 0 for offset in offsets):
+        raise ValueError("Frame timestamps must be non-negative and finite.")
+
+    suffix = _video_suffix(filename)
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix) as temporary_file:
+            temporary_file.write(video_bytes)
+            temporary_file.flush()
+            capture = cv2.VideoCapture(temporary_file.name)
+            if not capture.isOpened():
+                capture.release()
+                raise ValueError("Could not open this video to extract sampled frames.")
+
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+            duration_seconds = frame_count / fps if fps and fps > 0 else 0
             if duration_seconds <= 0:
                 capture.release()
                 raise ValueError("Could not determine the video duration or frame rate.")
+            if offsets[-1] > duration_seconds:
+                capture.release()
+                raise ValueError("A sampled frame timestamp is outside the video duration.")
 
-            sample_count = min(
-                max_frames,
-                max(1, math.ceil(duration_seconds / sample_every_seconds)),
-            )
-            last_offset = max(0.0, duration_seconds - (1.0 / fps))
-            offsets = (
-                [0.0]
-                if sample_count == 1
-                else [
-                    last_offset * index / (sample_count - 1)
-                    for index in range(sample_count)
-                ]
-            )
-
-            sampled: list[dict[str, Any]] = []
+            last_frame_offset = max(0.0, duration_seconds - (1.0 / fps))
+            extracted: list[dict[str, Any]] = []
             for offset in offsets:
-                capture.set(cv2.CAP_PROP_POS_MSEC, offset * 1000)
+                capture.set(
+                    cv2.CAP_PROP_POS_MSEC,
+                    min(offset, last_frame_offset) * 1000,
+                )
                 ok, bgr_frame = capture.read()
                 if not ok:
-                    continue
+                    capture.release()
+                    raise ValueError(
+                        f"Could not read the sampled frame at {offset:.3f} seconds."
+                    )
                 rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
                 image = Image.fromarray(rgb_frame)
                 image.thumbnail((1280, 1280))
                 buffer = BytesIO()
                 image.save(buffer, format="JPEG", quality=82)
-                sampled.append(
+                extracted.append(
                     {
-                        "offset_seconds": round(offset, 2),
+                        "offset_seconds": offset,
                         "duration_seconds": round(duration_seconds, 2),
                         "image_bytes": buffer.getvalue(),
                     }
@@ -153,16 +199,88 @@ def extract_video_frames(
             capture.release()
     except cv2.error as exc:
         raise ValueError(f"Unable to decode the uploaded video: {exc}") from exc
+    return extracted
 
-    if not sampled:
-        raise ValueError("No readable frames were found in this video.")
-    return sampled
+
+def create_browser_preview(
+    video_bytes: bytes,
+    filename: str,
+    *,
+    max_dimension: int = 960,
+    target_fps: float = 15.0,
+) -> bytes:
+    """Return browser-playable MP4 bytes, transcoding unsupported codecs."""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".mp4", ".avi", ".mpg", ".mpeg"}:
+        raise ValueError("Video preview supports MP4, AVI, and MPEG files.")
+    if max_dimension <= 0 or target_fps <= 0:
+        raise ValueError("Preview dimensions and frame rate must be positive.")
+
+    with tempfile.TemporaryDirectory(prefix="drone-preview-") as directory:
+        input_path = Path(directory) / f"source{suffix}"
+        output_path = Path(directory) / "preview.mp4"
+        input_path.write_bytes(video_bytes)
+        capture = cv2.VideoCapture(str(input_path))
+        if not capture.isOpened():
+            capture.release()
+            raise ValueError("Could not open this video for preview.")
+
+        if suffix == ".mp4":
+            fourcc = int(capture.get(cv2.CAP_PROP_FOURCC))
+            codec = "".join(chr((fourcc >> (8 * index)) & 0xFF) for index in range(4))
+            if codec.lower() in {"avc1", "avc3", "h264"}:
+                capture.release()
+                return video_bytes
+
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if fps <= 0 or width <= 0 or height <= 0:
+            capture.release()
+            raise ValueError("Could not read the video dimensions or frame rate.")
+
+        scale = min(1.0, max_dimension / max(width, height))
+        preview_width = max(2, int(width * scale) // 2 * 2)
+        preview_height = max(2, int(height * scale) // 2 * 2)
+        frame_step = max(1, math.ceil(fps / target_fps))
+        preview_fps = fps / frame_step
+        writer = cv2.VideoWriter(
+            str(output_path),
+            cv2.VideoWriter_fourcc(*"avc1"),
+            preview_fps,
+            (preview_width, preview_height),
+        )
+        if not writer.isOpened():
+            capture.release()
+            writer.release()
+            raise ValueError("This server cannot create a browser-playable video preview.")
+
+        frame_number = 0
+        try:
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                if frame_number % frame_step == 0:
+                    if (preview_width, preview_height) != (width, height):
+                        frame = cv2.resize(frame, (preview_width, preview_height))
+                    writer.write(frame)
+                frame_number += 1
+        except cv2.error as exc:
+            raise ValueError("Could not encode this video preview.") from exc
+        finally:
+            capture.release()
+            writer.release()
+
+        if frame_number == 0 or not output_path.is_file():
+            raise ValueError("No readable video frames were found for preview.")
+        return output_path.read_bytes()
 
 
 def analyze_video(
     video_bytes: bytes,
     filename: str,
-    sampled_frames: list[dict[str, Any]],
+    duration_seconds: float,
     api_key: str,
     *,
     file_timeout_seconds: float = FILE_PROCESSING_TIMEOUT_SECONDS,
@@ -174,22 +292,24 @@ def analyze_video(
     """Upload and analyze the complete video with Gemini's native video input."""
     if not video_bytes:
         raise ValueError("The selected video is empty.")
-    if not sampled_frames:
-        raise ValueError("At least one timestamped frame is required for indexing.")
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("Video duration must be a positive finite number.")
+
+    suffix = f".{filename.rsplit('.', 1)[-1]}" if "." in filename else ".mp4"
+    suffix = suffix.lower()
+    mime_type = VIDEO_MIME_TYPES.get(suffix)
+    if mime_type is None:
+        raise ValueError("Native video analysis supports MP4, AVI, and MPEG videos.")
 
     client = genai.Client(api_key=api_key)
-    suffix = f".{filename.rsplit('.', 1)[-1]}" if "." in filename else ".mp4"
-    if suffix.lower() != ".mp4":
-        raise ValueError("Native video analysis currently accepts MP4 uploads only.")
-
     with tempfile.TemporaryDirectory(prefix="drone-video-") as temporary_directory:
-        temporary_path = Path(temporary_directory) / "uploaded-video.mp4"
+        temporary_path = Path(temporary_directory) / f"uploaded-video{suffix}"
         temporary_path.write_bytes(video_bytes)
         if progress_callback:
             progress_callback("Uploading complete video to Gemini Files API...")
         video_file = client.files.upload(
             file=str(temporary_path),
-            config={"mime_type": "video/mp4", "display_name": Path(filename).name},
+            config={"mime_type": mime_type, "display_name": Path(filename).name},
         )
     if not video_file.name:
         raise ValueError("Gemini did not return an uploaded video file name.")
@@ -206,23 +326,17 @@ def analyze_video(
         response = _create_video_interaction(
             client,
             video_file,
-            sampled_frames,
+            duration_seconds=duration_seconds,
             timeout_seconds=interaction_timeout_seconds,
             poll_interval_seconds=poll_interval_seconds,
             model_name=model_name or MODEL_NAME,
+            fallback_mime_type=mime_type,
             progress_callback=progress_callback,
         )
         if not response.output_text:
             raise ValueError("Gemini returned no native video analysis.")
 
-        duration_seconds = max(
-            float(frame.get("duration_seconds", 0.0)) for frame in sampled_frames
-        )
-        result = parse_video_analysis(response.output_text, duration_seconds)
-        result["frame_observations"] = _align_frame_observations(
-            result["frame_observations"], sampled_frames
-        )
-        return result
+        return parse_video_analysis(response.output_text, duration_seconds)
     finally:
         client.files.delete(name=video_file.name)
 
@@ -263,32 +377,66 @@ def _file_state(video_file: Any) -> str:
 def _create_video_interaction(
     client: Any,
     video_file: Any,
-    sampled_frames: list[dict[str, Any]],
     *,
+    duration_seconds: float,
     timeout_seconds: float,
     poll_interval_seconds: float,
     model_name: str,
+    fallback_mime_type: str,
     progress_callback: Callable[[str], None] | None,
 ) -> Any:
-    offsets = [float(frame["offset_seconds"]) for frame in sampled_frames]
     prompt = (
-        "Review the complete property-surveillance video. Report only what is visible; "
+        "Review the complete property-surveillance video and return distinct, "
+        "visually supported activity events, including routine activity when it "
+        "provides useful context. Return an empty events array when no distinct "
+        "activity is visible; do not describe quiet frames or produce per-frame "
+        "observations. Also return a one-sentence summary of the entire video, "
+        "including normal context and notable visible activity, not just the "
+        "alert events. The decoded clip duration is "
+        f"{duration_seconds:.3f} seconds. Every returned timestamp must be clip-relative "
+        f"and between 0 and {duration_seconds:.3f} seconds inclusive. Report only what "
+        "is visible; "
         "do not identify people, infer intent, or claim identity tracking without clear "
         "visual evidence. Identify a person or vehicle entering/leaving only when a "
         "visible property boundary or access point supports that description; describe "
         "vehicles stopping near gates, sustained stationary presence, repeated activity "
         "at the same identifiable zone, and objects appearing/disappearing when visible. "
         "A gap between observations does not prove continuous presence or movement. "
-        "Use null when a property zone cannot be identified. Return events with "
-        "event_type (entry, vehicle_stop, stationary_presence, departure, "
-        "repeated_activity, appearing_disappearing, or other), object_category, concise description, "
+        "Use null when a property zone cannot be identified. Inspect the whole "
+        "timeline for distinct incidents, including abuse, arrest, burglary, arson, "
+        "assault, explosion, fighting, road accidents, robbery, shooting, "
+        "shoplifting, stealing, and vandalism. Use "
+        "these labels only when their defining action is directly visible: examples "
+        "include forced entry or visible property-taking for burglary/robbery, a "
+        "person visibly starting a fire for arson, physical striking or fighting "
+        "for assault/fighting/abuse, a visible blast for explosion, a visible "
+        "vehicle collision for road accident, a visible weapon discharge for "
+        "shooting, and clear restraint by identifiable authorities for arrest. "
+        "For shoplifting or stealing, describe visible concealment or removal of "
+        "property; do not assume payment or ownership status. For vandalism, require "
+        "visible property damage caused by a person. "
+        "A fire, carried object, argument, person on the ground, or contact between "
+        "people alone does not establish those labels. If the legal or behavioral "
+        "interpretation is uncertain, describe only visible actions. "
+        "Never infer criminal intent, unlawfulness, relationships, or identity. "
+        "Return events with event_type as a concise free-text activity label "
+        "describing the visible action (for example, 'car stops near gate' or "
+        "'person walks away'); do not restrict it to a fixed category list. "
+        "object_category, concise description, "
         "first/last observed offsets in seconds, estimated visible duration in seconds, "
         "location_zone, evidence observations, confidence 0..1, and supporting video "
-        "offsets in seconds. Return exactly one frame_observations item per requested "
-        "offset, in the same order, describing visible facts at that timestamp and "
-        "listing event IDs only when the association is directly supported. Do not "
-        "invent facts to fill an item. Frame offsets: "
-        f"{json.dumps(offsets)}."
+        "offsets in seconds. Provide one to three supporting timestamps per event. "
+        "Classify every event as either normal or alert. Use alert only for a "
+        "clearly visible, security-relevant incident, including the directly "
+        "observed actions above, crossing into a clearly identifiable restricted "
+        "property area, a vehicle stopping or remaining at an identifiable entrance, "
+        "or repeated activity visibly concentrated at an access point. Use normal "
+        "for routine movement, mere "
+        "presence, ambiguous behavior, or when the boundary/entrance is not "
+        "visibly identifiable. Do not infer loitering from gaps between observations, "
+        "criminal intent, or threat from appearance. Do not use simulated telemetry, "
+        "altitude, sector labels, or inferred time of day to determine classification. "
+        "Do not invent events or evidence to fill the response."
     )
     response = client.interactions.create(
         model=model_name,
@@ -296,7 +444,7 @@ def _create_video_interaction(
             {
                 "type": "video",
                 "uri": video_file.uri,
-                "mime_type": video_file.mime_type or "video/mp4",
+                "mime_type": video_file.mime_type or fallback_mime_type,
                 "processing": "auto",
             },
             {"type": "text", "text": prompt},
@@ -350,17 +498,53 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
     if not isinstance(result, dict):
         raise ValueError("Gemini video analysis must be a JSON object.")
     events = result.get("events")
-    observations = result.get("frame_observations")
-    if not isinstance(events, list) or not isinstance(observations, list):
-        raise ValueError("Gemini video analysis is missing events or frame observations.")
+    if not isinstance(events, list):
+        raise ValueError("Gemini video analysis is missing its events list.")
+    summary = result.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("Gemini video analysis is missing its video summary.")
 
     normalized_events: list[dict[str, Any]] = []
     event_ids: set[str] = set()
+    analysis_warnings: list[str] = []
     for index, event in enumerate(events, start=1):
         if not isinstance(event, dict):
             raise ValueError(f"Gemini returned invalid data for event {index}.")
-        start = _valid_offset(event.get("first_observed_seconds"), duration_seconds)
-        end = _valid_offset(event.get("last_observed_seconds"), duration_seconds)
+        raw_event_id = event.get("event_id", "")
+        event_label = (
+            raw_event_id.strip()
+            if isinstance(raw_event_id, str) and raw_event_id.strip()
+            else f"event {index}"
+        )
+        try:
+            start = _valid_offset(
+                event.get("first_observed_seconds"),
+                duration_seconds,
+                f"first observed offset for event {index}",
+            )
+            end = _valid_offset(
+                event.get("last_observed_seconds"),
+                duration_seconds,
+                f"last observed offset for event {index}",
+            )
+            supporting_offsets = _number_list(
+                event.get("supporting_timestamps_seconds"),
+                f"supporting timestamps for event {index}",
+            )
+            if not supporting_offsets:
+                raise ValueError(
+                    f"Gemini returned no supporting timestamps for event {index}."
+                )
+            supporting_offsets = [
+                _valid_offset(
+                    value,
+                    duration_seconds,
+                    f"supporting timestamp {support_index} for event {index}",
+                )
+                for support_index, value in enumerate(supporting_offsets, start=1)
+            ]
+        except _VideoTimestampOutOfRange:
+            continue
         if end < start:
             raise ValueError(f"Gemini returned reversed timestamps for event {index}.")
         event_description = event.get("description")
@@ -373,8 +557,18 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
             raise ValueError(f"Gemini omitted the description or object for event {index}.")
         event_description = event_description.strip()
         object_category = object_category.strip()
-        event_type = event_type.strip().lower()
-        raw_event_id = event.get("event_id", "")
+        event_type = event_type.strip()
+        raw_classification = event.get("classification")
+        classification = (
+            raw_classification.strip().lower()
+            if isinstance(raw_classification, str)
+            else ""
+        )
+        if classification not in {"normal", "alert"}:
+            analysis_warnings.append(
+                f"{event_label} had no valid normal/alert classification; treated as normal."
+            )
+            classification = "normal"
         event_id = (
             raw_event_id.strip()
             if isinstance(raw_event_id, str) and raw_event_id.strip()
@@ -386,12 +580,6 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
         event_observations = _string_list(
             event.get("observations"), f"observations for event {index}"
         )
-        supporting_offsets = _number_list(
-            event.get("supporting_timestamps_seconds"),
-            f"supporting timestamps for event {index}",
-        )
-        if not supporting_offsets:
-            raise ValueError(f"Gemini returned no supporting timestamps for event {index}.")
         location_zone = event.get("location_zone")
         if "location_zone" not in event or (
             location_zone is not None and not isinstance(location_zone, str)
@@ -409,6 +597,7 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
             {
                 "event_id": event_id,
                 "event_type": event_type,
+                "classification": classification,
                 "object_category": object_category,
                 "description": event_description,
                 "first_observed_timestamp": _format_video_offset(start),
@@ -422,103 +611,53 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
                 "observations": event_observations,
                 "confidence": _confidence(event.get("confidence")),
                 "supporting_timestamps": [
-                    _format_video_offset(_valid_offset(value, duration_seconds))
+                    _format_video_offset(value)
                     for value in supporting_offsets
                 ],
+                "supporting_offsets_seconds": supporting_offsets,
                 "first_observed_offset_seconds": start,
                 "last_observed_offset_seconds": end,
             }
         )
-
-    normalized_observations: list[dict[str, Any]] = []
-    for index, observation in enumerate(observations, start=1):
-        if not isinstance(observation, dict):
-            raise ValueError(f"Gemini returned invalid frame observation {index}.")
-        timestamp = _valid_offset(
-            observation.get("timestamp_seconds"), duration_seconds
-        )
-        description = observation.get("description")
-        activity = observation.get("activity")
-        if not isinstance(description, str) or not description.strip():
-            raise ValueError(
-                f"Gemini omitted the description for frame observation {index}."
-            )
-        if not isinstance(activity, str) or not activity.strip():
-            raise ValueError(
-                f"Gemini omitted the activity for frame observation {index}."
-            )
-        event_refs = _string_list(
-            observation.get("event_ids"), f"event IDs for frame observation {index}"
-        )
-        unknown_event_refs = set(event_refs) - event_ids
-        if unknown_event_refs:
-            raise ValueError(
-                f"Gemini associated frame observation {index} with unknown event IDs: "
-                f"{', '.join(sorted(unknown_event_refs))}."
-            )
-        normalized_observations.append(
-            {
-                "offset_seconds": timestamp,
-                "description": description,
-                "objects": _string_list(
-                    observation.get("objects"), f"objects for frame observation {index}"
-                ),
-                "activity": activity.strip(),
-                "confidence": _confidence(observation.get("confidence")),
-                "event_ids": event_refs,
-            }
-        )
-    return {"events": normalized_events, "frame_observations": normalized_observations}
-
-
-def _align_frame_observations(
-    observations: list[dict[str, Any]], sampled_frames: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    if len(observations) != len(sampled_frames):
-        raise ValueError(
-            "Gemini returned an unexpected number of timestamped frame observations."
-        )
-    aligned: list[dict[str, Any]] = []
-    for index, (observation, frame) in enumerate(
-        zip(observations, sampled_frames), start=1
-    ):
-        expected = float(frame["offset_seconds"])
-        if abs(observation["offset_seconds"] - expected) > 1.0:
-            raise ValueError(
-                f"Gemini's frame observation {index} does not match its requested timestamp."
-            )
-        aligned.append({**observation, "offset_seconds": expected})
-    return aligned
+    result: dict[str, Any] = {
+        "summary": summary.strip(),
+        "events": normalized_events,
+    }
+    if analysis_warnings:
+        result["warnings"] = analysis_warnings
+    return result
 
 
 def create_indexed_frames(
-    sampled_frames: list[dict[str, Any]],
     observations: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Pair native-video observations with local representative-frame thumbnails."""
-    if len(sampled_frames) != len(observations):
-        raise ValueError("Every indexed thumbnail must have one video observation.")
-    return [
-        {
-            "frame_id": f"FRAME-{index:03}",
-            "timestamp": "",
-            "video_timestamp": _format_video_offset(sample["offset_seconds"]),
-            "offset_seconds": float(sample["offset_seconds"]),
-            "location": "Video frame",
-            "visual_location": "Not identified",
-            "altitude_m": None,
-            "description": observation["description"],
-            "objects": observation["objects"],
-            "activity": observation["activity"],
-            "confidence": observation["confidence"],
-            "source": "Gemini native video analysis",
-            "event_ids": observation["event_ids"],
-            "thumbnail": sample["image_bytes"],
-        }
-        for index, (sample, observation) in enumerate(
-            zip(sampled_frames, observations), start=1
+    """Build searchable frame rows from regular, timestamped visual observations."""
+    indexed: list[dict[str, Any]] = []
+    for sample in sorted(
+        observations, key=lambda item: float(item["offset_seconds"])
+    ):
+        offset = float(sample["offset_seconds"])
+        indexed.append(
+            {
+                "frame_id": f"FRAME-{len(indexed) + 1:03}",
+                "timestamp": sample.get("timestamp", ""),
+                "video_timestamp": sample.get(
+                    "video_timestamp", _format_video_offset(offset)
+                ),
+                "offset_seconds": offset,
+                "location": "Docked camera",
+                "visual_location": sample.get("visual_location", "Not identified"),
+                "altitude_m": sample.get("altitude_m"),
+                "description": sample.get("description", ""),
+                "objects": sample.get("objects", []),
+                "activity": sample.get("activity", "observed"),
+                "confidence": sample.get("confidence"),
+                "source": "Gemini interval sample",
+                "event_ids": sample.get("event_ids", []),
+                "thumbnail": sample.get("thumbnail", sample.get("image_bytes")),
+            }
         )
-    ]
+    return indexed
 
 
 def associate_events_to_frames(
@@ -555,12 +694,12 @@ def correlate_events_with_telemetry(
     max_nearest_frame_distance_seconds: float = 5.0,
 ) -> list[dict[str, Any]]:
     """Add an explicitly simulated telemetry context aligned by clip offsets."""
-    patrol_start = None
+    simulation_start = None
     if frames:
         first_frame = min(
             frames, key=lambda frame: float(frame.get("offset_seconds", 0.0))
         )
-        patrol_start = datetime.fromisoformat(first_frame["timestamp"]) - timedelta(
+        simulation_start = datetime.fromisoformat(first_frame["timestamp"]) - timedelta(
             seconds=float(first_frame.get("offset_seconds", 0.0))
         )
     correlated: list[dict[str, Any]] = []
@@ -592,8 +731,8 @@ def correlate_events_with_telemetry(
         telemetry = [
             {
                 "clip_offset_seconds": frame.get("offset_seconds"),
-                "patrol_timestamp": frame.get("timestamp"),
-                "simulated_sector": frame.get("location"),
+                "simulated_timestamp": frame.get("timestamp"),
+                "simulated_location": frame.get("location"),
                 "simulated_altitude_m": frame.get("altitude_m"),
                 "simulated_position_x_m": frame.get("position_x_m"),
                 "simulated_position_y_m": frame.get("position_y_m"),
@@ -612,34 +751,45 @@ def correlate_events_with_telemetry(
                 "simulated_telemetry": telemetry,
                 "simulated_start_timestamp": (
                     (
-                        patrol_start + timedelta(seconds=start)
+                        simulation_start + timedelta(seconds=start)
                     ).isoformat(timespec="milliseconds")
-                    if patrol_start
+                    if simulation_start
                     else None
                 ),
                 "simulated_end_timestamp": (
                     (
-                        patrol_start + timedelta(seconds=end)
+                        simulation_start + timedelta(seconds=end)
                     ).isoformat(timespec="milliseconds")
-                    if patrol_start
+                    if simulation_start
                     else None
                 ),
                 "associated_frame_ids": associated_frame_ids,
                 "telemetry_note": (
-                    "Patrol times and any correlated coordinates are illustrative "
+                    "Fixed-camera timestamps, position, and altitude are illustrative "
                     "simulations aligned by clip offset, not visual observations or "
-                    "measured drone data."
+                    "measured data."
                 ),
             }
         )
     return correlated
 
 
-def _valid_offset(value: Any, duration_seconds: float) -> float:
-    number = _required_number(value, "video timestamp")
+def _valid_offset(
+    value: Any,
+    duration_seconds: float,
+    label: str = "video timestamp",
+) -> float:
+    number = _required_number(value, label)
     if not math.isfinite(number) or number < 0 or number > duration_seconds + 1.0:
-        raise ValueError("Gemini returned a timestamp outside the video duration.")
+        raise _VideoTimestampOutOfRange(
+            f"Gemini returned {label}={number:g}s outside the video duration "
+            f"({duration_seconds:g}s)."
+        )
     return min(number, duration_seconds)
+
+
+class _VideoTimestampOutOfRange(ValueError):
+    pass
 
 
 def _confidence(value: Any) -> float:
@@ -685,21 +835,88 @@ def _video_offset_seconds(timestamp: str) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+def _concise_frame_description(description: str, *, max_words: int = 18) -> str:
+    first_sentence = re.split(r"(?<=[.!?])\s+", description.strip(), maxsplit=1)[0]
+    words = first_sentence.split()
+    if len(words) <= max_words:
+        return first_sentence
+    return f"{' '.join(words[:max_words]).rstrip('.,;:')}…"
+
+
 def analyze_sampled_frames(
-    sampled_frames: list[dict[str, Any]], api_key: str
+    sampled_frames: list[dict[str, Any]],
+    api_key: str,
+    *,
+    model_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Analyze sampled images with Gemini and normalize observations."""
-    client = genai.Client(api_key=api_key)
+    """Analyze small image batches concurrently and preserve timestamp order."""
+    if not sampled_frames:
+        return []
+
     prompt = (
-        "Analyze the following sampled frames from a property-security drone. "
-        "For every image, return one observation in the same order with keys "
-        "description (concise, visible facts only), objects (array of short labels), "
-        "activity (short label), and confidence (number 0 to 1). Do not infer identity, "
-        "intent, or details not visible. If uncertain, say so in the description and "
-        "use a low confidence."
+        "Analyze timestamped samples from a fixed security camera. For each image, "
+        "return one observation in the same order with keys description, objects "
+        "(short labels), activity (short label), and confidence (0 to 1). The "
+        "description must be one concise sentence of at most 18 words, unique to "
+        "what is most visually notable in that image. Focus on visible people, "
+        "vehicles, actions, or meaningful changes; omit repeated scene-setting and "
+        "unchanged background items. If nothing notable changes, state the visible "
+        "status briefly. Treat each image as a point-in-time sample: do not infer "
+        "identity, intent, movement between samples, or details not visible. Do not "
+        "add lengthy uncertainty explanations."
     )
+    batches = [
+        (start, sampled_frames[start : start + FRAME_ANALYSIS_BATCH_SIZE])
+        for start in range(0, len(sampled_frames), FRAME_ANALYSIS_BATCH_SIZE)
+    ]
+    logger.info(
+        "Frame-index Gemini analysis started: %d samples, %d batches, up to %d concurrent requests.",
+        len(sampled_frames),
+        len(batches),
+        min(FRAME_ANALYSIS_MAX_WORKERS, len(batches)),
+    )
+    with ThreadPoolExecutor(
+        max_workers=min(FRAME_ANALYSIS_MAX_WORKERS, len(batches))
+    ) as executor:
+        results = list(
+            executor.map(
+                lambda batch: _analyze_sampled_frame_batch(
+                    batch[1],
+                    batch[0],
+                    api_key,
+                    model_name or MODEL_NAME,
+                    prompt,
+                ),
+                batches,
+            )
+        )
+    observations = [frame for batch in results for frame in batch]
+    logger.info(
+        "Frame-index Gemini analysis completed: %d sample observations.",
+        len(observations),
+    )
+    return observations
+
+
+def _analyze_sampled_frame_batch(
+    sampled_frames: list[dict[str, Any]],
+    starting_index: int,
+    api_key: str,
+    model_name: str,
+    prompt: str,
+) -> list[dict[str, Any]]:
+    batch_number = starting_index // FRAME_ANALYSIS_BATCH_SIZE + 1
+    started_at = time.monotonic()
+    logger.info(
+        "Frame-index Gemini batch %d started: %d samples (samples %d-%d).",
+        batch_number,
+        len(sampled_frames),
+        starting_index + 1,
+        starting_index + len(sampled_frames),
+    )
+    client = genai.Client(api_key=api_key)
     interaction_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    for index, frame in enumerate(sampled_frames, start=1):
+    for index, frame in enumerate(sampled_frames, start=starting_index + 1):
         interaction_input.extend(
             [
                 {
@@ -718,7 +935,7 @@ def analyze_sampled_frames(
         )
 
     response = client.interactions.create(
-        model=MODEL_NAME,
+        model=model_name,
         input=interaction_input,
         response_format={
             "type": "text",
@@ -764,12 +981,21 @@ def analyze_sampled_frames(
         )
 
     normalized: list[dict[str, Any]] = []
-    for index, (observation, sampled) in enumerate(zip(result, sampled_frames), start=1):
+    for index, (observation, sampled) in enumerate(
+        zip(result, sampled_frames), start=starting_index + 1
+    ):
         if not isinstance(observation, dict):
             raise ValueError(f"Gemini returned invalid data for frame {index}.")
         objects = observation.get("objects", [])
         if not isinstance(objects, list):
             objects = []
+        description = observation.get("description")
+        if not isinstance(description, str) or not description.strip():
+            description = "No clear visual description returned."
+        description = _concise_frame_description(description.strip())
+        activity = observation.get("activity")
+        if not isinstance(activity, str) or not activity.strip():
+            activity = "observed"
         confidence = observation.get("confidence", 0.0)
         try:
             confidence = max(0.0, min(1.0, float(confidence)))
@@ -779,17 +1005,29 @@ def analyze_sampled_frames(
             {
                 "frame_id": f"UPLOAD-{index:03}",
                 "timestamp": "",
+                "video_timestamp": _format_video_offset(
+                    float(sampled["offset_seconds"])
+                ),
                 "location": "Video frame",
                 "altitude_m": None,
-                "description": str(observation.get("description", "Unclear frame.")),
-                "objects": [str(item) for item in objects],
-                "activity": str(observation.get("activity", "observed")),
+                "description": description.strip(),
+                "objects": [
+                    item.strip()
+                    for item in objects
+                    if isinstance(item, str) and item.strip()
+                ],
+                "activity": activity.strip(),
                 "confidence": confidence,
-                "source": "Gemini video analysis",
+                "source": "Gemini interval sample",
                 "thumbnail": sampled["image_bytes"],
                 "offset_seconds": sampled["offset_seconds"],
             }
         )
+    logger.info(
+        "Frame-index Gemini batch %d completed in %.1f seconds.",
+        batch_number,
+        time.monotonic() - started_at,
+    )
     return normalized
 
 
@@ -810,6 +1048,7 @@ def summarize_observations(
     event_context = "\n".join(
         f"{event.get('first_observed_timestamp')}–"
         f"{event.get('last_observed_timestamp')} | "
+        f"{event.get('classification', 'normal')} | "
         f"{event.get('object_category')} | {event.get('description')}"
         for event in events or []
     )
@@ -840,7 +1079,8 @@ def answer_with_context(
     """Answer a follow-up using indexed observations and temporal events."""
     client = genai.Client(api_key=api_key)
     context = "\n".join(
-        f"Video offset {frame.get('video_timestamp', 'unknown')} | "
+        f"Sample {frame.get('frame_id', 'unknown')} at video offset "
+        f"{frame.get('video_timestamp', 'unknown')} | "
         f"Objects: {', '.join(frame.get('objects', [])) or 'none'} | "
         f"Visual zone: {frame.get('visual_location', 'unknown')} | "
         f"Simulated telemetry: {frame.get('altitude_m', 'unknown')} m, "
@@ -852,6 +1092,7 @@ def answer_with_context(
     event_context = "\n".join(
         f"{event.get('first_observed_timestamp')}–"
         f"{event.get('last_observed_timestamp')} | "
+        f"{event.get('classification', 'normal')} | "
         f"{event.get('object_category')} | {event.get('description')} | "
         f"Confidence: {event.get('confidence')} | "
         "Simulated telemetry only: "
@@ -861,12 +1102,20 @@ def answer_with_context(
     response = client.interactions.create(
         model=model_name or MODEL_NAME,
         input=(
-            "You are a cautious drone security analyst. Answer the user's question "
-            "using only the observations and temporal events below. Distinguish "
-            "visual evidence from "
-            "unknowns; telemetry values and local position are simulated, not measured "
-            "from the video. "
-            "Do not identify people or infer intent. Keep the answer brief.\n\n"
+            "You are a concise video analyst. Answer only what the user asks, "
+            "using only the timestamped frame-index observations and temporal "
+            "events below. Treat each sampled frame as a point-in-time observation. "
+            "Do not infer presence, absence, movement, or activity at unsampled "
+            "moments or between samples. Use an event interval only as returned; "
+            "do not claim more precision than the indexed records provide. Keep the "
+            "answer direct and brief. Do not add unsolicited caveats, unknowns, "
+            "confidence scores, normal/alert labels, simulated telemetry, unrelated "
+            "events or time ranges, or explanations of the analysis process. Include "
+            "those details only if asked or needed to avoid a false claim. For time "
+            "questions, list only the relevant event time or interval; do not imply "
+            "continuous activity between supporting observations. If the records "
+            "do not specify the requested fact, say briefly: Not specified. "
+            "Do not identify people or infer intent.\n\n"
             f"Temporal events:\n{event_context or 'None'}\n\n"
             f"Indexed observations:\n{context}\n\nQuestion: {question}"
         ),

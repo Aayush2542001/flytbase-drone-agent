@@ -60,7 +60,7 @@ class FrameIndex:
         self._connection.commit()
 
     def replace_frames(self, frames: list[dict[str, Any]]) -> None:
-        """Replace the current session's indexed patrol with the provided frames."""
+        """Replace the current session's timestamped frame samples."""
         self._connection.execute("DELETE FROM frames")
         self._connection.executemany(
             """
@@ -177,7 +177,7 @@ class FrameIndex:
         start_time: str = "",
         end_time: str = "",
     ) -> list[dict[str, Any]]:
-        """Search temporal events; time bounds use their simulated patrol timeline."""
+        """Search temporal events using their simulated timestamp alignment."""
         conditions: list[str] = []
         parameters: list[str] = []
         if start_time:

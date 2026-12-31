@@ -1,22 +1,132 @@
-import json
 from base64 import b64encode
+import json
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from src.drone_security import vision
 
 
+def test_avi_browser_preview_is_seekable_mp4(tmp_path):
+    source_path = tmp_path / "source.avi"
+    writer = vision.cv2.VideoWriter(
+        str(source_path),
+        vision.cv2.VideoWriter_fourcc(*"XVID"),
+        10,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for frame_number in range(20):
+        frame = np.full((48, 64, 3), frame_number, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+    preview_bytes = vision.create_browser_preview(
+        source_path.read_bytes(),
+        source_path.name,
+    )
+    preview_path = tmp_path / "preview.mp4"
+    preview_path.write_bytes(preview_bytes)
+    capture = vision.cv2.VideoCapture(str(preview_path))
+    assert capture.isOpened()
+    assert capture.get(vision.cv2.CAP_PROP_FRAME_COUNT) == 20
+    assert capture.get(vision.cv2.CAP_PROP_FPS) == 10
+    capture.release()
+
+
+def test_mpeg_browser_preview_is_converted_to_h264_mp4(tmp_path):
+    source_path = tmp_path / "source.avi"
+    writer = vision.cv2.VideoWriter(
+        str(source_path),
+        vision.cv2.VideoWriter_fourcc(*"XVID"),
+        10,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for frame_number in range(20):
+        writer.write(np.full((48, 64, 3), frame_number, dtype=np.uint8))
+    writer.release()
+
+    preview_bytes = vision.create_browser_preview(
+        source_path.read_bytes(),
+        "source.mpg",
+    )
+    preview_path = tmp_path / "preview.mp4"
+    preview_path.write_bytes(preview_bytes)
+    capture = vision.cv2.VideoCapture(str(preview_path))
+
+    assert capture.isOpened()
+    assert capture.get(vision.cv2.CAP_PROP_FRAME_COUNT) == 20
+    capture.release()
+
+
+def test_mp4_with_non_browser_codec_is_transcoded_to_h264(tmp_path):
+    source_path = tmp_path / "source.mp4"
+    writer = vision.cv2.VideoWriter(
+        str(source_path),
+        vision.cv2.VideoWriter_fourcc(*"mp4v"),
+        10,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for frame_number in range(20):
+        writer.write(np.full((48, 64, 3), frame_number, dtype=np.uint8))
+    writer.release()
+
+    preview_bytes = vision.create_browser_preview(
+        source_path.read_bytes(),
+        source_path.name,
+    )
+    preview_path = tmp_path / "preview.mp4"
+    preview_path.write_bytes(preview_bytes)
+    capture = vision.cv2.VideoCapture(str(preview_path))
+    fourcc = int(capture.get(vision.cv2.CAP_PROP_FOURCC))
+    codec = "".join(chr((fourcc >> (8 * index)) & 0xFF) for index in range(4))
+
+    assert capture.isOpened()
+    assert codec.lower() in {"avc1", "avc3", "h264"}
+    assert capture.get(vision.cv2.CAP_PROP_FRAME_COUNT) == 20
+    capture.release()
+
+
+def test_h264_mp4_preview_is_not_reencoded(tmp_path):
+    source_path = tmp_path / "source.mp4"
+    writer = vision.cv2.VideoWriter(
+        str(source_path),
+        vision.cv2.VideoWriter_fourcc(*"avc1"),
+        10,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for frame_number in range(20):
+        writer.write(np.full((48, 64, 3), frame_number, dtype=np.uint8))
+    writer.release()
+    source_bytes = source_path.read_bytes()
+
+    assert vision.create_browser_preview(source_bytes, source_path.name) == source_bytes
+
+
 def test_gemini_frame_results_are_normalized_without_live_api_call(monkeypatch):
     class FakeInteractions:
         def create(self, **kwargs):
-            assert kwargs["model"] == vision.MODEL_NAME
+            assert kwargs["model"] == "gemini-index"
             assert kwargs["store"] is False
             assert kwargs["input"][1] == {
                 "type": "text",
                 "text": "Frame 1, video offset 4.5 seconds:",
             }
+            assert "one concise sentence of at most 18 words" in (
+                kwargs["input"][0]["text"]
+            )
+            assert "omit repeated scene-setting and unchanged background items" in (
+                kwargs["input"][0]["text"]
+            )
+            assert "do not infer identity, intent, movement between samples" in (
+                kwargs["input"][0]["text"]
+            )
             assert kwargs["input"][2] == {
                 "type": "image",
                 "data": b64encode(b"sample-frame").decode("ascii"),
@@ -45,14 +155,75 @@ def test_gemini_frame_results_are_normalized_without_live_api_call(monkeypatch):
     )
     sampled = [{"offset_seconds": 4.5, "image_bytes": b"sample-frame"}]
 
-    observations = vision.analyze_sampled_frames(sampled, "test-key")
+    observations = vision.analyze_sampled_frames(
+        sampled, "test-key", model_name="gemini-index"
+    )
 
     assert len(observations) == 1
     assert observations[0]["frame_id"] == "UPLOAD-001"
     assert observations[0]["offset_seconds"] == 4.5
+    assert observations[0]["video_timestamp"] == "00:00:04.500"
     assert observations[0]["objects"] == ["person", "vehicle"]
     assert observations[0]["confidence"] == 0.87
     assert observations[0]["thumbnail"] == b"sample-frame"
+
+
+def test_gemini_frame_batches_run_in_parallel_and_keep_video_order(
+    monkeypatch, caplog
+):
+    caplog.set_level("INFO")
+    batch_sizes = []
+    concurrent_calls = Barrier(3)
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            concurrent_calls.wait(timeout=3)
+            frame_prompts = [
+                item["text"]
+                for item in kwargs["input"]
+                if item["type"] == "text"
+                and item["text"].startswith("Frame ")
+            ]
+            batch_sizes.append(len(frame_prompts))
+            observations = []
+            for frame_prompt in frame_prompts:
+                offset = frame_prompt.split("video offset ", 1)[1].split()[0]
+                observations.append(
+                    {
+                        "description": f"Observed at {offset}",
+                        "objects": [],
+                        "activity": "observed",
+                        "confidence": 0.8,
+                    }
+                )
+            return SimpleNamespace(
+                output_text=json.dumps({"observations": observations})
+            )
+
+    monkeypatch.setattr(
+        vision.genai,
+        "Client",
+        lambda api_key: SimpleNamespace(interactions=FakeInteractions()),
+    )
+    samples = [
+        {"offset_seconds": float(offset), "image_bytes": b"sample"}
+        for offset in range(0, 45, 5)
+    ]
+
+    observations = vision.analyze_sampled_frames(samples, "test-key")
+
+    assert sorted(batch_sizes) == [1, 4, 4]
+    assert [frame["offset_seconds"] for frame in observations] == list(
+        map(float, range(0, 45, 5))
+    )
+    assert [frame["frame_id"] for frame in observations] == [
+        f"UPLOAD-{index:03}" for index in range(1, 10)
+    ]
+    assert "Frame-index Gemini analysis started: 9 samples, 3 batches" in caplog.text
+    assert caplog.text.count("Frame-index Gemini batch") == 6
+    assert "Frame-index Gemini analysis completed: 9 sample observations." in (
+        caplog.text
+    )
 
 
 def test_gemini_frame_results_reject_invalid_json(monkeypatch):
@@ -73,6 +244,18 @@ def test_gemini_frame_results_reject_invalid_json(monkeypatch):
         )
 
 
+def test_frame_description_is_one_sentence_and_at_most_eighteen_words():
+    description = (
+        "At night, a grey car is stopped near the storefront while a person stands "
+        "beside its open driver-side door. The scene includes umbrellas and signs."
+    )
+
+    concise = vision._concise_frame_description(description)
+
+    assert len(concise.rstrip("…").split()) <= 18
+    assert "The scene includes" not in concise
+
+
 def test_summary_and_follow_up_use_interactions_without_storing(monkeypatch):
     calls = []
 
@@ -88,7 +271,10 @@ def test_summary_and_follow_up_use_interactions_without_storing(monkeypatch):
     )
     frames = [
         {
+            "frame_id": "FRAME-001",
             "timestamp": "2025-01-01 00:01:00",
+            "video_timestamp": "00:00:02.000",
+            "offset_seconds": 2.0,
             "location": "main gate",
             "objects": ["person"],
             "altitude_m": 12,
@@ -107,14 +293,24 @@ def test_summary_and_follow_up_use_interactions_without_storing(monkeypatch):
     assert len(calls) == 2
     assert all(call["model"] == vision.MODEL_NAME for call in calls)
     assert all(call["store"] is False for call in calls)
+    follow_up_prompt = calls[1]["input"]
+    assert "Answer only what the user asks" in follow_up_prompt
+    assert "Do not add unsolicited caveats" in follow_up_prompt
+    assert "do not imply continuous activity" in follow_up_prompt.lower()
+    assert "FRAME-001 at video offset 00:00:02.000" in follow_up_prompt
+    assert "Do not infer presence, absence, movement, or activity at unsampled" in (
+        follow_up_prompt
+    )
 
 
 def video_analysis_payload():
     return {
+        "summary": "A person is visible entering the monitored area.",
         "events": [
             {
                 "event_id": "EV-1",
                 "event_type": "vehicle_stop",
+                "classification": "normal",
                 "object_category": "car",
                 "description": "A car remains stationary near the north gate.",
                 "first_observed_seconds": 2,
@@ -126,29 +322,47 @@ def video_analysis_payload():
                 "supporting_timestamps_seconds": [2, 5, 7],
             }
         ],
-        "frame_observations": [
-            {
-                "timestamp_seconds": 0,
-                "description": "A driveway is visible.",
-                "objects": [],
-                "activity": "empty",
-                "confidence": 0.8,
-                "event_ids": [],
-            },
-            {
-                "timestamp_seconds": 5,
-                "description": "A car is stopped near the gate.",
-                "objects": ["car"],
-                "activity": "stationary",
-                "confidence": 0.9,
-                "event_ids": ["EV-1"],
-            },
-        ],
     }
 
 
+def test_event_activity_accepts_and_preserves_free_text():
+    payload = video_analysis_payload()
+    payload["events"][0]["event_type"] = "Vehicle reverses into a parked car"
+
+    analysis = vision.parse_video_analysis(json.dumps(payload), duration_seconds=10)
+
+    assert analysis["events"][0]["event_type"] == (
+        "Vehicle reverses into a parked car"
+    )
+
+
+def test_gemini_alert_classification_is_preserved_and_invalid_value_defaults_normal():
+    payload = video_analysis_payload()
+    payload["events"][0]["classification"] = "alert"
+
+    alert_analysis = vision.parse_video_analysis(
+        json.dumps(payload), duration_seconds=10
+    )
+    assert alert_analysis["events"][0]["classification"] == "alert"
+
+    payload["events"][0]["classification"] = "urgent"
+    normal_analysis = vision.parse_video_analysis(
+        json.dumps(payload), duration_seconds=10
+    )
+    assert normal_analysis["events"][0]["classification"] == "normal"
+    assert "treated as normal" in normal_analysis["warnings"][0]
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_mime"),
+    [
+        ("patrol.mp4", "video/mp4"),
+        ("patrol.avi", "video/x-msvideo"),
+        ("patrol.mpg", "video/mpeg"),
+    ],
+)
 def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
-    monkeypatch,
+    monkeypatch, filename, expected_mime
 ):
     payload = json.dumps(video_analysis_payload())
     upload_paths = []
@@ -160,7 +374,7 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     uploaded_file = SimpleNamespace(
         name="files/video-1",
         uri="https://generativelanguage.googleapis.com/files/video-1",
-        mime_type="video/mp4",
+        mime_type=expected_mime,
         state=SimpleNamespace(name="PROCESSING"),
     )
     active_file = SimpleNamespace(**{**vars(uploaded_file), "state": "ACTIVE"})
@@ -169,7 +383,8 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
         def upload(self, *, file, config):
             upload_paths.append(Path(file))
             assert Path(file).is_file()
-            assert config["mime_type"] == "video/mp4"
+            assert Path(file).suffix == Path(filename).suffix
+            assert config["mime_type"] == expected_mime
             return uploaded_file
 
         def get(self, *, name):
@@ -201,15 +416,10 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
         ),
     )
     monkeypatch.setattr(vision.time, "sleep", lambda seconds: None)
-    samples = [
-        {"offset_seconds": 0.0, "duration_seconds": 10.0, "image_bytes": b"thumb0"},
-        {"offset_seconds": 5.0, "duration_seconds": 10.0, "image_bytes": b"thumb5"},
-    ]
-
     analysis = vision.analyze_video(
-        b"actual mp4 bytes",
-        "patrol.mp4",
-        samples,
+        b"actual video bytes",
+        filename,
+        10.0,
         "test-key",
         poll_interval_seconds=0,
         model_name="gemini-test-video-model",
@@ -225,14 +435,37 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     assert request["input"][0] == {
         "type": "video",
         "uri": uploaded_file.uri,
-        "mime_type": "video/mp4",
+        "mime_type": expected_mime,
         "processing": "auto",
     }
+    assert request["input"][1]["type"] == "text"
+    assert "do not describe quiet frames" in request["input"][1]["text"]
+    assert "one-sentence summary of the entire video" in request["input"][1]["text"]
+    assert "Classify every event as either normal or alert" in request["input"][1]["text"]
+    assert "burglary, arson" in request["input"][1]["text"]
+    assert "shoplifting, stealing, and vandalism" in request["input"][1]["text"]
+    assert "visible weapon discharge" in request["input"][1]["text"]
+    assert "decoded clip duration is 10.000 seconds" in request["input"][1]["text"]
+    event_schema = request["response_format"]["schema"]["properties"]["events"][
+        "items"
+    ]
+    assert "summary" in request["response_format"]["schema"]["required"]
+    assert "classification" in event_schema["required"]
+    assert event_schema["properties"]["event_type"] == {"type": "string"}
+    assert event_schema["properties"]["classification"]["enum"] == [
+        "normal",
+        "alert",
+    ]
+    assert "concise free-text activity label" in request["input"][1]["text"]
+    assert "do not restrict it to a fixed category list" in request["input"][1]["text"]
+    assert "frame_observations" not in request["response_format"]["schema"]["properties"]
     assert request["background"] is True
     assert request["store"] is True
     assert len(analysis["events"]) == 1
+    assert analysis["summary"] == "A person is visible entering the monitored area."
     assert analysis["events"][0]["first_observed_timestamp"] == "00:00:02.000"
-    assert analysis["frame_observations"][1]["offset_seconds"] == 5.0
+    assert analysis["events"][0]["classification"] == "normal"
+    assert analysis["events"][0]["supporting_offsets_seconds"] == [2.0, 5.0, 7.0]
 
 
 def test_native_video_processing_failure_is_reported_and_never_uses_frame_api(
@@ -263,13 +496,11 @@ def test_native_video_processing_failure_is_reported_and_never_uses_frame_api(
             files=FakeFiles(), interactions=FakeInteractions()
         ),
     )
-    samples = [{"offset_seconds": 0.0, "duration_seconds": 1.0, "image_bytes": b"x"}]
-
     with pytest.raises(ValueError, match="processing failed"):
         vision.analyze_video(
             b"mp4",
             "patrol.mp4",
-            samples,
+            1.0,
             "test-key",
             poll_interval_seconds=0,
         )
@@ -312,13 +543,11 @@ def test_native_video_quota_failure_is_reported_and_remote_resources_are_deleted
             files=FakeFiles(), interactions=FakeInteractions()
         ),
     )
-    samples = [{"offset_seconds": 0.0, "duration_seconds": 1.0, "image_bytes": b"x"}]
-
     with pytest.raises(ValueError, match="RESOURCE_EXHAUSTED"):
         vision.analyze_video(
             b"mp4",
             "patrol.mp4",
-            samples,
+            1.0,
             "test-key",
             poll_interval_seconds=0,
         )
@@ -327,33 +556,108 @@ def test_native_video_quota_failure_is_reported_and_remote_resources_are_deleted
     assert deleted_files == ["files/over-quota"]
 
 
-def test_temporal_response_rejects_timestamp_outside_video_duration():
+def test_temporal_response_skips_out_of_range_events_and_keeps_valid_events():
     payload = video_analysis_payload()
-    payload["events"][0]["last_observed_seconds"] = 12
+    invalid_start_event = {
+        **payload["events"][0],
+        "event_id": "EV-2",
+        "first_observed_seconds": 114,
+        "last_observed_seconds": 120,
+        "supporting_timestamps_seconds": [114],
+    }
+    invalid_support_event = {
+        **payload["events"][0],
+        "event_id": "EV-3",
+        "supporting_timestamps_seconds": [12],
+    }
+    payload["events"].extend([invalid_start_event, invalid_support_event])
 
-    with pytest.raises(ValueError, match="outside the video duration"):
-        vision.parse_video_analysis(json.dumps(payload), duration_seconds=10)
+    analysis = vision.parse_video_analysis(json.dumps(payload), duration_seconds=10)
+
+    assert [event["event_id"] for event in analysis["events"]] == ["EV-1"]
+    assert "warnings" not in analysis
 
 
-def test_temporal_response_rejects_unknown_frame_event_associations():
-    payload = video_analysis_payload()
-    payload["frame_observations"][0]["event_ids"] = ["not-an-event"]
+def test_regular_index_samples_exist_even_when_no_events_are_detected():
+    analysis = vision.parse_video_analysis(
+        json.dumps({"summary": "No distinct activity is visible.", "events": []}),
+        duration_seconds=10,
+    )
 
-    with pytest.raises(ValueError, match="unknown event IDs"):
-        vision.parse_video_analysis(json.dumps(payload), duration_seconds=10)
+    assert analysis == {
+        "summary": "No distinct activity is visible.",
+        "events": [],
+    }
+    assert vision.regular_sample_offsets(12.5) == [0.0, 5.0, 10.0]
+    samples = [
+        {
+            "offset_seconds": 0.0,
+            "video_timestamp": "00:00:00.000",
+            "description": "A gate is visible.",
+            "objects": ["gate"],
+            "activity": "stationary",
+            "confidence": 0.8,
+            "thumbnail": b"thumb0",
+        },
+        {
+            "offset_seconds": 5.0,
+            "video_timestamp": "00:00:05.000",
+            "description": "The area remains visible.",
+            "objects": [],
+            "activity": "stationary",
+            "confidence": 0.7,
+            "thumbnail": b"thumb1",
+        },
+    ]
+
+    frames = vision.create_indexed_frames(samples)
+
+    assert len(frames) == 2
+    assert frames[0]["event_ids"] == []
+    assert frames[0]["video_timestamp"] == "00:00:00.000"
+    assert frames[0]["thumbnail"] == b"thumb0"
+    assert frames[0]["objects"] == ["gate"]
+    assert frames[1]["description"] == "The area remains visible."
+
+
+@pytest.mark.parametrize(
+    ("duration", "interval", "expected"),
+    [
+        (12.0, 5.0, [0.0, 5.0, 10.0]),
+        (3.0, 1.0, [0.0, 1.0, 2.0]),
+        (2.5, 1.0, [0.0, 1.0, 2.0]),
+        (0.5, 1.0, [0.0]),
+    ],
+)
+def test_regular_sample_offsets_are_interval_based(duration, interval, expected):
+    assert vision.regular_sample_offsets(duration, interval) == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "interval"),
+    [(0, 1), (-1, 1), (10, 0), (float("inf"), 1)],
+)
+def test_regular_sample_offsets_reject_invalid_values(duration, interval):
+    with pytest.raises(ValueError):
+        vision.regular_sample_offsets(duration, interval)
 
 
 def test_event_frame_association_and_telemetry_are_labeled_simulated():
     payload = vision.parse_video_analysis(
-        json.dumps(video_analysis_payload()), duration_seconds=10
+        json.dumps(video_analysis_payload()), duration_seconds=12
     )
     samples = [
-        {"offset_seconds": 0.0, "image_bytes": b"thumb0"},
-        {"offset_seconds": 5.0, "image_bytes": b"thumb5"},
+        {
+            "offset_seconds": offset,
+            "description": f"Sample at {offset}.",
+            "objects": ["car"],
+            "activity": "stationary",
+            "confidence": 0.8,
+            "thumbnail": f"thumb{offset}".encode(),
+        }
+        for offset in vision.regular_sample_offsets(12)
     ]
-    frames = vision.create_indexed_frames(
-        samples, payload["frame_observations"]
-    )
+    frames = vision.create_indexed_frames(samples)
     from datetime import datetime
 
     from src.drone_security.simulator import simulate_telemetry
@@ -363,8 +667,15 @@ def test_event_frame_association_and_telemetry_are_labeled_simulated():
     events = vision.correlate_events_with_telemetry(payload["events"], frames)
 
     assert frames[1]["event_ids"] == ["EV-1"]
-    assert events[0]["associated_frame_ids"] == ["FRAME-001", "FRAME-002"]
+    assert frames[-1]["event_ids"] == []
+    assert events[0]["associated_frame_ids"] == [
+        "FRAME-001",
+        "FRAME-002",
+    ]
     assert events[0]["simulated_telemetry"][0]["source"] == "Simulated"
+    assert events[0]["simulated_telemetry"][0]["simulated_location"] == (
+        "Docked camera"
+    )
     assert events[0]["simulated_start_timestamp"] == "2026-12-30T00:00:02.000"
     assert "not visual observations" in events[0]["telemetry_note"]
 
@@ -374,27 +685,22 @@ def test_telemetry_correlation_omits_distant_frames_but_keeps_simulated_event_ti
 
     from src.drone_security.simulator import simulate_telemetry
 
+    nearby_event = {
+        "event_id": "EV-near",
+        "event_type": "entry",
+        "object_category": "person",
+        "description": "A person enters the visible area.",
+        "first_observed_offset_seconds": 0.0,
+        "last_observed_offset_seconds": 5.0,
+        "supporting_offsets_seconds": [0.0, 5.0],
+        "confidence": 0.8,
+        "location_zone": None,
+    }
     frames = vision.create_indexed_frames(
         [
-            {"offset_seconds": 0.0, "image_bytes": b"thumb"},
-            {"offset_seconds": 5.0, "image_bytes": b"thumb"},
-        ],
-        [
-            {
-                "description": "Empty scene.",
-                "objects": [],
-                "activity": "empty",
-                "confidence": 0.8,
-                "event_ids": [],
-            },
-            {
-                "description": "Empty scene.",
-                "objects": [],
-                "activity": "empty",
-                "confidence": 0.8,
-                "event_ids": [],
-            },
-        ],
+            {"offset_seconds": 0.0, "thumbnail": b"thumb"},
+            {"offset_seconds": 5.0, "thumbnail": b"thumb"},
+        ]
     )
     frames = simulate_telemetry(
         frames, datetime.fromisoformat("2026-12-30T12:00:00")
