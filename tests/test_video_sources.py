@@ -127,15 +127,15 @@ def test_sample_video_catalog_lists_all_flat_video_files(tmp_path):
     assert all(video.category == "Samples" for video in catalog)
 
 
-def test_uploaded_video_is_prepared_with_first_minute_limit(tmp_path):
+def test_uploaded_video_preserves_duration_over_one_minute(tmp_path):
     source_path = tmp_path / "uploaded-source.mp4"
-    create_standalone_video(source_path, frame_count=50)
+    create_standalone_video(source_path, fps=1, frame_count=65)
     source_bytes = source_path.read_bytes()
 
     prepared = video_sources.prepare_uploaded_video(
         source_bytes,
         "RoadAccidents032_x264.mp4",
-        max_duration_seconds=3,
     )
 
-    assert get_video_duration(prepared, "RoadAccidents032_x264.mp4") == 3
+    assert prepared == source_bytes
+    assert get_video_duration(prepared, "RoadAccidents032_x264.mp4") == 65

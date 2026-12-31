@@ -39,9 +39,9 @@ and warns that playback may be unavailable.
 The root `packages.txt` installs FFmpeg on Streamlit Community Cloud; it is used
 to create browser-compatible H.264 previews when OpenCV cannot encode H.264.
 
-Standalone uploads and bundled sample videos use only the first 60 seconds for
-preview and analysis. The full DCSASS and anomaly datasets remain in the
-repository's local data folder and are not selectable from the browser.
+Uploaded videos are analyzed at their full duration. Bundled sample videos are
+limited to their first 60 seconds. The full DCSASS and anomaly datasets remain
+in the repository's local data folder and are not selectable from the browser.
 
 ## Analysis
 

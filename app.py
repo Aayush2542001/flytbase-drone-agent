@@ -41,7 +41,7 @@ st.set_page_config(
 )
 
 CHOOSE_SAMPLE_ID = "Select a sample video"
-MAX_VIDEO_DURATION_SECONDS = 60
+MAX_SAMPLE_VIDEO_DURATION_SECONDS = 60
 
 st.markdown(
     """
@@ -262,7 +262,7 @@ def video_source_panel() -> None:
             digest = hashlib.sha256(
                 source_name.encode("utf-8") + b"\0" + uploaded_bytes
             ).hexdigest()
-            source_key = f"upload:first-{MAX_VIDEO_DURATION_SECONDS}s:{digest}"
+            source_key = f"upload:{digest}"
             try:
                 video_bytes, preview_bytes = get_cached_video_source(
                     source_key,
@@ -270,7 +270,6 @@ def video_source_panel() -> None:
                     lambda: video_sources.prepare_uploaded_video(
                         uploaded_bytes,
                         source_name,
-                        max_duration_seconds=MAX_VIDEO_DURATION_SECONDS,
                     ),
                 )
             except (OSError, ValueError, TimeoutError) as exc:
@@ -305,7 +304,7 @@ def video_source_panel() -> None:
         if selected_video is not None:
             source_name = selected_video.filename
             source_key = (
-                f"sample:first-{MAX_VIDEO_DURATION_SECONDS}s:"
+                f"sample:first-{MAX_SAMPLE_VIDEO_DURATION_SECONDS}s:"
                 f"{selected_video.source_id}"
             )
             try:
@@ -314,7 +313,7 @@ def video_source_panel() -> None:
                     source_name,
                     lambda: video_sources.load_anomaly_video(
                         selected_video,
-                        max_duration_seconds=MAX_VIDEO_DURATION_SECONDS,
+                        max_duration_seconds=MAX_SAMPLE_VIDEO_DURATION_SECONDS,
                     ),
                 )
             except (OSError, ValueError, TimeoutError) as exc:

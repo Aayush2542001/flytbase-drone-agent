@@ -156,26 +156,11 @@ def load_anomaly_video(
 def prepare_uploaded_video(
     video_bytes: bytes,
     filename: str,
-    *,
-    max_duration_seconds: float,
 ) -> bytes:
-    """Prepare a browser-selected standalone video using a temporary local copy."""
+    """Validate a browser-selected video without truncating its duration."""
     safe_filename = Path(filename).name
     if not video_bytes:
         raise ValueError("The selected video is empty.")
     if Path(safe_filename).suffix.casefold() not in SUPPORTED_VIDEO_SUFFIXES:
         raise ValueError(f"Unsupported video format: {Path(safe_filename).suffix}.")
-
-    with tempfile.TemporaryDirectory(prefix="selected-video-") as directory:
-        path = Path(directory) / safe_filename
-        path.write_bytes(video_bytes)
-        video = AnomalyVideo(
-            source_id=safe_filename,
-            category="Selected file",
-            filename=safe_filename,
-            path=path,
-        )
-        return load_anomaly_video(
-            video,
-            max_duration_seconds=max_duration_seconds,
-        )
+    return video_bytes

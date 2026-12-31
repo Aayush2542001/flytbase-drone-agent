@@ -63,8 +63,8 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     native_analysis_started = Event()
     frame_index_started = Event()
 
-    def prepare_video(video_bytes, filename, *, max_duration_seconds):
-        preparation_calls.append((video_bytes, filename, max_duration_seconds))
+    def prepare_video(video_bytes, filename):
+        preparation_calls.append((video_bytes, filename))
         return b"first-minute-video"
 
     def analyze_selected_video(
@@ -163,7 +163,7 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     assert not app.file_uploader
     assert "Replace video" in [button.label for button in app.button]
     assert preparation_calls == [
-        (b"selected-file-bytes", "RoadAccidents032_x264.mp4", 60)
+        (b"selected-file-bytes", "RoadAccidents032_x264.mp4")
     ]
     assert any(
         "original video is available for analysis" in item.value
