@@ -46,7 +46,11 @@ repository's local data folder and are not selectable from the browser.
 
 ## Analysis
 
-Gemini receives the combined video and returns temporally supported events.
+Gemini receives the combined video through a streaming Interactions API request
+and returns temporally supported events. As complete event objects arrive, the
+activity panel shows them as provisional; the final validated response replaces
+that live view after the stream completes. Streamlit updates its browser over
+its existing connection; the app does not expose a separate SSE endpoint.
 In parallel, OpenCV samples a frame every ten seconds for the searchable frame
 index, and Gemini describes those images in batches of four, with up to three
 requests running concurrently. Running both analyses together can increase

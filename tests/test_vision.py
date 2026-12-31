@@ -434,13 +434,15 @@ def test_gemini_alert_classification_is_preserved_and_invalid_value_defaults_nor
 def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     monkeypatch, filename, expected_mime
 ):
-    payload = json.dumps(video_analysis_payload())
+    payload = json.dumps(video_analysis_payload(), separators=(",", ":"))
     upload_paths = []
     deleted_files = []
     interaction_requests = []
     file_polls = []
-    interaction_polls = []
     deleted_interactions = []
+    stream_closed = []
+    provisional_events = []
+    completion_reached = False
     uploaded_file = SimpleNamespace(
         name="files/video-1",
         uri="https://generativelanguage.googleapis.com/files/video-1",
@@ -467,13 +469,42 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     class FakeInteractions:
         def create(self, **kwargs):
             interaction_requests.append(kwargs)
-            return SimpleNamespace(id="interaction-1", status="IN_PROGRESS")
-
-        def get(self, *, id):
-            interaction_polls.append(id)
-            return SimpleNamespace(
-                id=id, status="COMPLETED", output_text=payload
+            event_text = json.dumps(
+                video_analysis_payload()["events"][0], separators=(",", ":")
             )
+            event_start = payload.index(event_text)
+            event_middle = event_start + len(event_text) // 2
+            event_end = event_start + len(event_text)
+
+            class FakeStream:
+                def __iter__(self):
+                    nonlocal completion_reached
+                    yield {
+                        "event_type": "interaction.created",
+                        "interaction": {"id": "interaction-1"},
+                    }
+                    for fragment in (
+                        payload[:event_middle],
+                        payload[event_middle:event_end],
+                        payload[event_end:],
+                    ):
+                        yield {
+                            "event_type": "step.delta",
+                            "delta": {"type": "text", "text": fragment},
+                        }
+                    completion_reached = True
+                    yield {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "interaction-1",
+                            "status": "completed",
+                        },
+                    }
+
+                def close(self):
+                    stream_closed.append(True)
+
+            return FakeStream()
 
         def delete(self, *, id):
             deleted_interactions.append(id)
@@ -493,12 +524,18 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
         "test-key",
         poll_interval_seconds=0,
         model_name="gemini-test-video-model",
+        event_callback=lambda event: provisional_events.append(
+            (event, completion_reached)
+        ),
     )
 
     assert file_polls == ["files/video-1"]
-    assert interaction_polls == ["interaction-1"]
     assert deleted_interactions == ["interaction-1"]
     assert deleted_files == ["files/video-1"]
+    assert stream_closed == [True]
+    assert len(provisional_events) == 1
+    assert provisional_events[0][0]["event_id"] == "EV-1"
+    assert provisional_events[0][1] is False
     assert not upload_paths[0].exists()
     request = interaction_requests[0]
     assert request["model"] == "gemini-test-video-model"
@@ -529,7 +566,8 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     assert "concise free-text activity label" in request["input"][1]["text"]
     assert "do not restrict it to a fixed category list" in request["input"][1]["text"]
     assert "frame_observations" not in request["response_format"]["schema"]["properties"]
-    assert request["background"] is True
+    assert request["background"] is False
+    assert request["stream"] is True
     assert request["store"] is True
     assert len(analysis["events"]) == 1
     assert analysis["summary"] == "A person is visible entering the monitored area."
@@ -577,7 +615,7 @@ def test_native_video_processing_failure_is_reported_and_never_uses_frame_api(
     assert deleted == ["files/bad"]
 
 
-def test_native_video_quota_failure_is_reported_and_remote_resources_are_deleted(
+def test_native_video_stream_failure_is_reported_and_remote_resources_are_deleted(
     monkeypatch,
 ):
     deleted_files = []
@@ -597,10 +635,17 @@ def test_native_video_quota_failure_is_reported_and_remote_resources_are_deleted
 
     class FakeInteractions:
         def create(self, **kwargs):
-            return SimpleNamespace(
-                id="interaction-over-quota",
-                status="FAILED",
-                errors=[{"code": "RESOURCE_EXHAUSTED"}],
+            return iter(
+                [
+                    {
+                        "event_type": "interaction.created",
+                        "interaction": {"id": "interaction-over-quota"},
+                    },
+                    {
+                        "event_type": "error",
+                        "error": {"code": "RESOURCE_EXHAUSTED"},
+                    },
+                ]
             )
 
         def delete(self, *, id):

@@ -6,11 +6,12 @@ import math
 import os
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
+from queue import Empty, Queue
 from typing import Any, Callable
 
 import pandas as pd
 import streamlit as st
-from google.genai.errors import APIError
+from google.genai.errors import APIError, ContinuationInterruptedError
 
 from src.drone_security import video_sources
 from src.drone_security.alerts import is_gemini_alert
@@ -364,7 +365,7 @@ def video_source_panel() -> None:
         else:
             try:
                 analysis_cache = st.session_state.video_analysis_cache
-                cache_key = f"interval-index-v3:{source_key}"
+                cache_key = f"interval-index-v4:{source_key}"
                 if cache_key in analysis_cache:
                     cached_analysis = analysis_cache[cache_key]
                     visual_frames = cached_analysis["frames"]
@@ -379,9 +380,29 @@ def video_source_panel() -> None:
                         )
                         model_name = get_model_name()
                         status.update(
-                            label="Running video analysis and frame indexing in parallel…",
+                            label="Video events and frame index running…",
                             state="running",
                         )
+                        stream_updates: Queue[dict[str, Any]] = Queue()
+                        streamed_video_events: list[dict[str, Any]] = []
+
+                        def report_video_progress(message: str) -> None:
+                            logger.info("Native video analysis: %s", message)
+
+                        def report_video_event(event: dict[str, Any]) -> None:
+                            stream_updates.put(event)
+
+                        def render_stream_updates() -> None:
+                            while True:
+                                try:
+                                    event = stream_updates.get_nowait()
+                                except Empty:
+                                    return
+                                streamed_video_events.append(event)
+                                if activity_placeholder:
+                                    with activity_placeholder.container():
+                                        render_streamed_events(streamed_video_events)
+
                         with ThreadPoolExecutor(max_workers=2) as executor:
                             video_future = executor.submit(
                                 analyze_video,
@@ -390,9 +411,8 @@ def video_source_panel() -> None:
                                 duration_seconds,
                                 api_key,
                                 model_name=model_name,
-                                progress_callback=lambda message: logger.info(
-                                    "Native video analysis: %s", message
-                                ),
+                                progress_callback=report_video_progress,
+                                event_callback=report_video_event,
                             )
                             index_future = executor.submit(
                                 build_interval_frame_index,
@@ -412,17 +432,17 @@ def video_source_panel() -> None:
                                     timeout=0.5,
                                     return_when=FIRST_COMPLETED,
                                 )
+                                render_stream_updates()
                                 for future in completed:
                                     stage = pending.pop(future)
                                     if stage == "video":
                                         analysis = future.result()
                                         status.update(
                                             label=(
-                                                "Video analysis complete; waiting for "
-                                                "frame indexing…"
+                                                "Video events complete · Frame indexing "
+                                                "running…"
                                                 if pending
-                                                else "Video analysis and frame indexing "
-                                                "complete."
+                                                else "Video events and frame index complete."
                                             ),
                                             state="running",
                                         )
@@ -430,14 +450,15 @@ def video_source_panel() -> None:
                                         visual_frames = future.result()
                                         status.update(
                                             label=(
-                                                "Frame index complete; waiting for "
-                                                "video analysis…"
+                                                "Frame index complete · Video events "
+                                                "running…"
                                                 if pending
-                                                else "Video analysis and frame indexing "
-                                                "complete."
+                                                else "Video events and frame index complete."
                                             ),
                                             state="running",
                                         )
+                                render_stream_updates()
+                            render_stream_updates()
                         video_events = analysis["events"]
                         video_summary = analysis["summary"]
                         analysis_warnings = analysis.get("warnings", [])
@@ -466,7 +487,12 @@ def video_source_panel() -> None:
                 st.session_state.active_analysis_warnings = analysis_warnings
                 st.session_state.active_analysis_source_key = source_key
                 analysis_succeeded = True
-            except (ValueError, TimeoutError, APIError) as exc:
+            except (
+                ValueError,
+                TimeoutError,
+                APIError,
+                ContinuationInterruptedError,
+            ) as exc:
                 logger.exception("Video analysis or frame indexing failed.")
                 st.error(f"Analysis failed: {exc}")
 
@@ -509,6 +535,18 @@ def build_activity_rows(
         {key: value for key, value in row.items() if key != "_sort_offset"}
         for row in rows
     ]
+
+
+def render_streamed_events(events: list[dict[str, Any]]) -> None:
+    st.caption(f"Live events · {len(events)} found so far")
+    st.dataframe(
+        pd.DataFrame(build_activity_rows(events)).style.apply(
+            style_activity_row,
+            axis=1,
+        ),
+        hide_index=True,
+        use_container_width=True,
+    )
 
 
 def format_video_time(offset_seconds: float) -> str:

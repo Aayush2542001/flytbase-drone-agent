@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 import cv2
 from google import genai
+from google.genai.errors import ContinuationInterruptedError
 from PIL import Image
 
 
@@ -374,8 +375,9 @@ def analyze_video(
     poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
     model_name: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    event_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Upload and analyze the complete video with Gemini's native video input."""
+    """Analyze native video and emit validated events as Gemini streams them."""
     if not video_bytes:
         raise ValueError("The selected video is empty.")
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
@@ -409,20 +411,20 @@ def analyze_video(
         )
         if progress_callback:
             progress_callback("Gemini is analyzing video events and timestamps...")
-        response = _create_video_interaction(
+        output_text = _create_video_interaction(
             client,
             video_file,
             duration_seconds=duration_seconds,
             timeout_seconds=interaction_timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
             model_name=model_name or MODEL_NAME,
             fallback_mime_type=mime_type,
             progress_callback=progress_callback,
+            event_callback=event_callback,
         )
-        if not response.output_text:
+        if not output_text:
             raise ValueError("Gemini returned no native video analysis.")
 
-        return parse_video_analysis(response.output_text, duration_seconds)
+        return parse_video_analysis(output_text, duration_seconds)
     finally:
         client.files.delete(name=video_file.name)
 
@@ -466,11 +468,11 @@ def _create_video_interaction(
     *,
     duration_seconds: float,
     timeout_seconds: float,
-    poll_interval_seconds: float,
     model_name: str,
     fallback_mime_type: str,
     progress_callback: Callable[[str], None] | None,
-) -> Any:
+    event_callback: Callable[[dict[str, Any]], None] | None,
+) -> str:
     prompt = (
         "Review the complete property-surveillance video and return distinct, "
         "visually supported activity events, including routine activity when it "
@@ -540,40 +542,158 @@ def _create_video_interaction(
             "mime_type": "application/json",
             "schema": VIDEO_ANALYSIS_SCHEMA,
         },
-        background=True,
+        background=False,
         store=True,
+        stream=True,
+        timeout=timeout_seconds,
     )
-    interaction_id = getattr(response, "id", None)
-    if not interaction_id:
-        raise ValueError("Gemini started a background interaction without an ID.")
+    interaction_ids: list[str] = []
+    seen_interaction_ids: set[str] = set()
+    output_fragments: list[str] = []
+    streamed_events: list[dict[str, Any]] = []
+    emitted_event_ids: set[str] = set()
+    incremental_parser = _IncrementalEventParser()
+    completion_status = ""
+    completion_errors: Any = None
     try:
-        deadline = time.monotonic() + timeout_seconds
-        while _interaction_status(response) == "IN_PROGRESS":
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    "Gemini video analysis did not finish within "
-                    f"{timeout_seconds:g} seconds."
-                )
-            if progress_callback:
-                progress_callback("Gemini is reviewing the video timeline...")
-            time.sleep(poll_interval_seconds)
-            response = client.interactions.get(id=interaction_id)
-        status = _interaction_status(response)
-        if status not in {"COMPLETED", "SUCCEEDED"}:
-            errors = getattr(response, "errors", None)
-            details = f": {errors}" if errors else ""
+        if progress_callback:
+            progress_callback("Gemini is streaming video events...")
+        for event in response:
+            event_type = _stream_field(event, "event_type")
+            interaction = _stream_field(event, "interaction")
+            interaction_id = _stream_field(interaction, "id")
+            if interaction_id and interaction_id not in seen_interaction_ids:
+                interaction_ids.append(interaction_id)
+                seen_interaction_ids.add(interaction_id)
+
+            if event_type == "step.delta":
+                delta = _stream_field(event, "delta")
+                if _stream_field(delta, "type") == "text":
+                    fragment = _stream_field(delta, "text")
+                    if isinstance(fragment, str):
+                        output_fragments.append(fragment)
+                        for streamed_event in incremental_parser.feed(fragment):
+                            streamed_events.append(streamed_event)
+                            if event_callback:
+                                partial_analysis = parse_video_analysis(
+                                    json.dumps(
+                                        {
+                                            "summary": "Video analysis is in progress.",
+                                            "events": streamed_events,
+                                        }
+                                    ),
+                                    duration_seconds,
+                                )
+                                for normalized_event in partial_analysis["events"]:
+                                    event_id = normalized_event["event_id"]
+                                    if event_id not in emitted_event_ids:
+                                        event_callback(normalized_event)
+                                        emitted_event_ids.add(event_id)
+            elif event_type == "interaction.status_update":
+                status = _stream_field(event, "status")
+                if progress_callback and status:
+                    progress_callback(f"Gemini video analysis status: {status}")
+            elif event_type == "interaction.completed":
+                status = _stream_field(interaction, "status")
+                completion_status = str(
+                    getattr(status, "name", status) or ""
+                ).lower()
+                completion_errors = _stream_field(interaction, "errors")
+            elif event_type == "error":
+                error = _stream_field(event, "error")
+                raise ValueError(f"Gemini video analysis stream failed: {error}")
+
+        if completion_status not in {"completed", "succeeded"}:
+            details = f": {completion_errors}" if completion_errors else ""
             raise ValueError(
-                f"Gemini video analysis ended with status "
-                f"{status or 'unknown'}{details}."
+                "Gemini video analysis ended with status "
+                f"{completion_status or 'unknown'}{details}."
             )
-        return response
+        return "".join(output_fragments)
+    except ContinuationInterruptedError as exc:
+        for interaction_id in exc.continuation_ids:
+            if interaction_id not in seen_interaction_ids:
+                interaction_ids.append(interaction_id)
+                seen_interaction_ids.add(interaction_id)
+        raise
     finally:
-        client.interactions.delete(id=interaction_id)
+        close_stream = getattr(response, "close", None)
+        if callable(close_stream):
+            close_stream()
+        for interaction_id in interaction_ids:
+            client.interactions.delete(id=interaction_id)
 
 
-def _interaction_status(response: Any) -> str:
-    status = getattr(response, "status", None)
-    return str(getattr(status, "name", status) or "").upper()
+def _stream_field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+class _IncrementalEventParser:
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.position: int | None = None
+        self.finished = False
+        self.decoder = json.JSONDecoder()
+
+    def feed(self, fragment: str) -> list[dict[str, Any]]:
+        self.buffer += fragment
+        if self.finished:
+            return []
+        if self.position is None:
+            self.position = self._find_events_array()
+            if self.position is None:
+                return []
+
+        parsed_events: list[dict[str, Any]] = []
+        while self.position < len(self.buffer):
+            while self.position < len(self.buffer) and (
+                self.buffer[self.position].isspace()
+                or self.buffer[self.position] == ","
+            ):
+                self.position += 1
+            if self.position >= len(self.buffer):
+                break
+            if self.buffer[self.position] == "]":
+                self.finished = True
+                break
+            try:
+                event, end = self.decoder.raw_decode(self.buffer, self.position)
+            except json.JSONDecodeError:
+                break
+            if not isinstance(event, dict):
+                raise ValueError("Gemini streamed a non-object video event.")
+            parsed_events.append(event)
+            self.position = end
+        return parsed_events
+
+    def _find_events_array(self) -> int | None:
+        index = 0
+        while index < len(self.buffer):
+            if self.buffer[index] != '"':
+                index += 1
+                continue
+            try:
+                key, end = self.decoder.raw_decode(self.buffer, index)
+            except json.JSONDecodeError:
+                return None
+            if key == "events":
+                cursor = end
+                while cursor < len(self.buffer) and self.buffer[cursor].isspace():
+                    cursor += 1
+                if cursor == len(self.buffer):
+                    return None
+                if self.buffer[cursor] == ":":
+                    cursor += 1
+                    while cursor < len(self.buffer) and self.buffer[cursor].isspace():
+                        cursor += 1
+                    if cursor == len(self.buffer):
+                        return None
+                    if self.buffer[cursor] == "[":
+                        return cursor + 1
+            index = end
+        return None
 
 
 def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str, Any]:

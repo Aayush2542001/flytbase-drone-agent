@@ -46,6 +46,7 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     st.cache_data.clear()
     preparation_calls = []
     analysis_calls = []
+    streamed_event_updates = []
     native_analysis_started = Event()
     frame_index_started = Event()
 
@@ -58,11 +59,25 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
         filename,
         duration_seconds,
         api_key,
-        **_kwargs,
+        **kwargs,
     ):
         analysis_calls.append((video_bytes, filename, duration_seconds, api_key))
         native_analysis_started.set()
         assert frame_index_started.wait(timeout=1.5)
+        event_callback = kwargs.get("event_callback")
+        if event_callback:
+            event_callback(
+                {
+                    "event_id": "EV-1",
+                    "event_type": "vehicle stops",
+                    "classification": "normal",
+                    "object_category": "car",
+                    "first_observed_offset_seconds": 1.0,
+                    "last_observed_offset_seconds": 2.0,
+                    "estimated_duration_seconds": 1.0,
+                }
+            )
+            streamed_event_updates.append(True)
         return {
             "summary": "A road accident is visible.",
             "events": [
@@ -151,6 +166,7 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     assert analysis_calls == [
         (b"first-minute-video", "RoadAccidents032_x264.mp4", 3.0, "test-key")
     ]
+    assert streamed_event_updates == [True]
     assert len(app.dataframe) == 1
     assert app.dataframe[0].value["Type"].tolist() == ["LOG"]
     assert app.session_state["active_events"][0]["event_id"] == "EV-1"
