@@ -80,3 +80,49 @@ def test_real_telemetry_does_not_use_simulated_altitude_rule():
     }
 
     assert evaluate_alerts([frame]) == []
+
+
+def test_vehicle_stop_alert_requires_gate_context_and_configured_duration():
+    event = {
+        "event_id": "EV-12",
+        "event_type": "vehicle_stop",
+        "object_category": "car",
+        "description": "A car remains stationary near the gate.",
+        "location_zone": "North gate",
+        "first_observed_timestamp": "00:01:00.000",
+        "estimated_duration_seconds": 180,
+        "associated_frame_ids": ["FRAME-004"],
+    }
+
+    alerts = evaluate_alerts(
+        [],
+        events=[event],
+        vehicle_stop_threshold_seconds=120,
+    )
+
+    assert len(alerts) == 1
+    assert alerts[0]["category"] == "Extended vehicle stop"
+    assert alerts[0]["frame_id"] == "FRAME-004"
+    assert ">= 120 seconds" in alerts[0]["rule"]
+
+
+def test_vehicle_passing_or_short_stop_does_not_raise_extended_stop_alert():
+    passing = {
+        "event_id": "EV-13",
+        "event_type": "other",
+        "object_category": "vehicle",
+        "description": "A vehicle passes the gate.",
+        "location_zone": "Gate",
+        "estimated_duration_seconds": 180,
+    }
+    short_stop = {
+        **passing,
+        "event_id": "EV-14",
+        "event_type": "vehicle_stop",
+        "description": "A vehicle is stopped at the gate.",
+        "estimated_duration_seconds": 30,
+    }
+
+    assert evaluate_alerts(
+        [], events=[passing, short_stop], vehicle_stop_threshold_seconds=120
+    ) == []

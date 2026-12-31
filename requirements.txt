@@ -1,5 +1,5 @@
 streamlit
-google-genai
+google-genai>=2.34.0
 opencv-python-headless
 pillow
 pandas
