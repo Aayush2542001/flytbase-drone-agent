@@ -39,6 +39,8 @@ datasets are local and ignored by Git; they are not copied into the repository.
 For Streamlit Community Cloud, make the required dataset available to that
 runtime. If the hosting runtime cannot transcode a browser preview, the app
 retains the original video for analysis and warns that playback may be unavailable.
+The root `packages.txt` installs FFmpeg on Streamlit Community Cloud; it is used
+to create browser-compatible H.264 previews when OpenCV cannot encode H.264.
 
 DCSASS recordings are assembled from numerically ordered segments (for example
 `_0`, `_1`, `_2`). Anomaly collection files are standalone videos in category

@@ -8,6 +8,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -242,6 +244,31 @@ def create_browser_preview(
         scale = min(1.0, max_dimension / max(width, height))
         preview_width = max(2, int(width * scale) // 2 * 2)
         preview_height = max(2, int(height * scale) // 2 * 2)
+        ffmpeg_path = shutil.which("ffmpeg")
+        if ffmpeg_path:
+            capture.release()
+            try:
+                return _transcode_preview_with_ffmpeg(
+                    ffmpeg_path,
+                    input_path,
+                    output_path,
+                    preview_width=preview_width,
+                    preview_height=preview_height,
+                    target_fps=min(fps, target_fps),
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "FFmpeg preview encoding failed; trying OpenCV: %s",
+                    exc,
+                )
+                capture = cv2.VideoCapture(str(input_path))
+                if not capture.isOpened():
+                    capture.release()
+                    raise ValueError(
+                        "Could not reopen this video after FFmpeg preview encoding failed."
+                    ) from exc
+                output_path.unlink(missing_ok=True)
+
         frame_step = max(1, math.ceil(fps / target_fps))
         preview_fps = fps / frame_step
         writer = cv2.VideoWriter(
@@ -275,6 +302,65 @@ def create_browser_preview(
         if frame_number == 0 or not output_path.is_file():
             raise ValueError("No readable video frames were found for preview.")
         return output_path.read_bytes()
+
+
+def _transcode_preview_with_ffmpeg(
+    ffmpeg_path: str,
+    input_path: Path,
+    output_path: Path,
+    *,
+    preview_width: int,
+    preview_height: int,
+    target_fps: float,
+) -> bytes:
+    command = [
+        ffmpeg_path,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        f"fps={target_fps:g},scale={preview_width}:{preview_height}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output_path.unlink(missing_ok=True)
+        raise ValueError("FFmpeg timed out while creating the video preview.") from exc
+
+    if result.returncode != 0 or not output_path.is_file():
+        output_path.unlink(missing_ok=True)
+        logger.warning("FFmpeg preview error: %s", (result.stderr or "").strip()[:1000])
+        raise ValueError("FFmpeg could not create a browser-compatible video preview.")
+    return output_path.read_bytes()
 
 
 def analyze_video(

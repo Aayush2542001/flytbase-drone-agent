@@ -92,6 +92,37 @@ def test_mp4_with_non_browser_codec_is_transcoded_to_h264(tmp_path):
     capture.release()
 
 
+def test_preview_uses_ffmpeg_h264_encoder_when_available(tmp_path, monkeypatch):
+    source_path = tmp_path / "source.mp4"
+    writer = vision.cv2.VideoWriter(
+        str(source_path),
+        vision.cv2.VideoWriter_fourcc(*"mp4v"),
+        10,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for frame_number in range(20):
+        writer.write(np.full((48, 64, 3), frame_number, dtype=np.uint8))
+    writer.release()
+    commands = []
+
+    def fake_ffmpeg(command, **_kwargs):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"browser-compatible-preview")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(vision.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(vision.subprocess, "run", fake_ffmpeg)
+
+    preview = vision.create_browser_preview(source_path.read_bytes(), source_path.name)
+
+    assert preview == b"browser-compatible-preview"
+    assert commands[0][commands[0].index("-c:v") + 1] == "libx264"
+    assert commands[0][commands[0].index("-pix_fmt") + 1] == "yuv420p"
+    assert commands[0][commands[0].index("-c:a") + 1] == "aac"
+    assert "+faststart" in commands[0]
+
+
 def test_h264_mp4_preview_is_not_reencoded(tmp_path):
     source_path = tmp_path / "source.mp4"
     writer = vision.cv2.VideoWriter(
