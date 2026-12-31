@@ -32,11 +32,14 @@ def mock_sample_video_catalog(monkeypatch, sample):
     )
 
 
-def test_computer_video_picker_is_the_default_source():
+def test_sample_browser_is_the_default_video_source():
     app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
 
     assert not app.exception
-    assert app.radio[0].value == "From Finder / File Explorer"
+    assert app.radio[0].options == ["Browse video collections", "Upload video"]
+    assert app.radio[0].value == "Browse video collections"
+    assert app.selectbox[0].label == "Sample video"
+    app.radio[0].set_value("Upload video").run()
     assert app.file_uploader[0].label == "Choose a video"
     assert not app.file_uploader[0].accept_multiple_files
     assert app.button[0].disabled
@@ -140,12 +143,13 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     monkeypatch.setattr(st, "secrets", {"GEMINI_API_KEY": "test-key"})
 
     app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
+    app.radio[0].set_value("Upload video").run()
     app.file_uploader[0].set_value(
         ("RoadAccidents032_x264.mp4", b"selected-file-bytes", "video/mp4")
     ).run()
 
     assert not app.exception
-    assert app.radio[0].value == "From Finder / File Explorer"
+    assert app.radio[0].value == "Upload video"
     assert not app.file_uploader
     assert "Replace video" in [button.label for button in app.button]
     assert preparation_calls == [

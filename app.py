@@ -215,13 +215,15 @@ def video_source_panel() -> None:
     video_bytes = None
     preview_bytes = None
     source_key = ""
+    if st.session_state.get("video_source_mode") == "From Finder / File Explorer":
+        st.session_state.video_source_mode = "Upload video"
     source_mode = st.radio(
         "Video source",
-        ["From Finder / File Explorer", "Browse video collections"],
+        ["Browse video collections", "Upload video"],
         horizontal=True,
         key="video_source_mode",
     )
-    if source_mode == "From Finder / File Explorer":
+    if source_mode == "Upload video":
         file_column, analyze_column = st.columns([5, 1])
         selected_upload = st.session_state.chosen_video_payload
         with file_column:

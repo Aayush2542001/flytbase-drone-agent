@@ -19,10 +19,9 @@ The default model is `gemini-helium` for native video analysis; set
 
 ## Video sources
 
-Choose a standalone video with **From Finder / File Explorer** to open the
-browser's system file picker. This works for local Streamlit and deployed
-Streamlit Community Cloud. Use **Browse video collections** to select one of
-the bundled sample videos.
+Use **Browse video collections** to select one of the bundled sample videos.
+Choose **Upload video** to open the browser's system file picker for a standalone
+video. This works for local Streamlit and deployed Streamlit Community Cloud.
 
 The collection browser lists only the standalone videos placed in
 `sample_videos/`; it does not show the full DCSASS or anomaly datasets:
