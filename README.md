@@ -21,36 +21,33 @@ The default model is `gemini-helium` for native video analysis; set
 
 Choose a standalone video with **From Finder / File Explorer** to open the
 browser's system file picker. This works for local Streamlit and deployed
-Streamlit Community Cloud. For segmented DCSASS recordings, use
-**Browse video collections** instead.
+Streamlit Community Cloud. Use **Browse video collections** to select one of
+the bundled sample videos.
 
-The collection browser offers the local DCSASS dataset and the standalone
-`Anomaly-Videos-Part-3` collection:
+The collection browser lists only the standalone videos placed in
+`sample_videos/`; it does not show the full DCSASS or anomaly datasets:
 
 ```text
-Drone videos/Kaggle/archive/DCSASS Dataset
-Drone videos/Anomaly-Videos-Part-3
+sample_videos/
 ```
 
-Use the collection and category selectors, then search within that folder by
-filename. This avoids displaying every recording in one long list. Override
-the default paths with `DCSASS_DATASET_PATH` or `ANOMALY_VIDEOS_PATH`. The
-datasets are local and ignored by Git; they are not copied into the repository.
-For Streamlit Community Cloud, make the required dataset available to that
-runtime. If the hosting runtime cannot transcode a browser preview, the app
-retains the original video for analysis and warns that playback may be unavailable.
+Put standalone videos directly in `sample_videos/` to include them
+in the repository and deploy them with Streamlit Community Cloud. Keep each
+file within GitHub's 100 MB per-file limit. The larger datasets under
+`Drone videos/` remain local and ignored by Git. If the hosting runtime cannot
+transcode a browser preview, the app retains the original video for analysis
+and warns that playback may be unavailable.
 The root `packages.txt` installs FFmpeg on Streamlit Community Cloud; it is used
 to create browser-compatible H.264 previews when OpenCV cannot encode H.264.
 
-DCSASS recordings are assembled from numerically ordered segments (for example
-`_0`, `_1`, `_2`). Anomaly collection files are standalone videos in category
-folders. Both sources use only the first 60 seconds for preview and analysis;
-DCSASS annotations are not imported.
+Standalone uploads and bundled sample videos use only the first 60 seconds for
+preview and analysis. The full DCSASS and anomaly datasets remain in the
+repository's local data folder and are not selectable from the browser.
 
 ## Analysis
 
 Gemini receives the combined video and returns temporally supported events.
-In parallel, OpenCV samples a frame every five seconds for the searchable frame
+In parallel, OpenCV samples a frame every ten seconds for the searchable frame
 index, and Gemini describes those images in batches of four, with up to three
 requests running concurrently. Running both analyses together can increase
 Gemini API concurrency. This interval-based index is not an index of every

@@ -113,6 +113,20 @@ def test_anomaly_video_shorter_than_limit_is_not_reencoded(tmp_path):
     assert prepared == source_bytes
 
 
+def test_sample_video_catalog_lists_all_flat_video_files(tmp_path):
+    videos = [tmp_path / f"sample-{index}.mp4" for index in range(8)]
+    for path in videos:
+        path.touch()
+    (tmp_path / "notes.txt").touch()
+
+    catalog = video_sources.list_sample_videos(tmp_path)
+
+    assert [video.filename for video in catalog] == [
+        f"sample-{index}.mp4" for index in range(8)
+    ]
+    assert all(video.category == "Samples" for video in catalog)
+
+
 def test_uploaded_video_is_prepared_with_first_minute_limit(tmp_path):
     source_path = tmp_path / "uploaded-source.mp4"
     create_standalone_video(source_path, frame_count=50)

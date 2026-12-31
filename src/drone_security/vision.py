@@ -124,7 +124,7 @@ def get_video_duration(video_bytes: bytes, filename: str) -> float:
 
 def regular_sample_offsets(
     duration_seconds: float,
-    interval_seconds: float = 5.0,
+    interval_seconds: float = 10.0,
 ) -> list[float]:
     """Return regular video offsets before the clip end, including offset zero."""
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
@@ -727,8 +727,8 @@ def create_indexed_frames(
             {
                 "frame_id": f"FRAME-{len(indexed) + 1:03}",
                 "timestamp": sample.get("timestamp", ""),
-                "video_timestamp": sample.get(
-                    "video_timestamp", _format_video_offset(offset)
+                "video_timestamp": _format_video_timestamp(
+                    sample.get("video_timestamp") or _format_video_offset(offset)
                 ),
                 "offset_seconds": offset,
                 "location": "Docked camera",
@@ -909,16 +909,48 @@ def _number_list(value: Any, label: str) -> list[float]:
 
 
 def _format_video_offset(offset_seconds: float) -> str:
-    milliseconds = round(max(0.0, offset_seconds) * 1000)
-    hours, remainder = divmod(milliseconds, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    seconds, milliseconds = divmod(remainder, 1000)
-    return f"{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}"
+    total_seconds = int(max(0.0, offset_seconds))
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"{minutes:02}:{seconds:02}"
 
 
 def _video_offset_seconds(timestamp: str) -> float:
-    hours, minutes, seconds = timestamp.split(":")
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    parts = timestamp.split(":")
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return int(minutes) * 60 + float(seconds)
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    raise ValueError(f"Invalid video timestamp: {timestamp}")
+
+
+def _format_video_timestamp(timestamp: Any) -> str:
+    if not isinstance(timestamp, str) or not timestamp:
+        return "unknown"
+    if timestamp == "unknown":
+        return timestamp
+    return _format_video_offset(_video_offset_seconds(timestamp))
+
+
+def _frame_video_timestamp(frame: dict[str, Any]) -> str:
+    timestamp = frame.get("video_timestamp")
+    if not timestamp:
+        timestamp = frame.get("timestamp", "")[11:19]
+    return _format_video_timestamp(timestamp)
+
+
+def _normalize_video_timecodes(text: str) -> str:
+    def format_timecode(match: re.Match[str]) -> str:
+        hours, minutes, seconds = match.groups()
+        total_minutes = int(minutes) + int(hours or 0) * 60
+        return f"{total_minutes:02}:{seconds}"
+
+    return re.sub(
+        r"(?<![\wT:])(?:(\d+):)?(\d{2}):(\d{2})(?:\.\d+)?(?![\d:])",
+        format_timecode,
+        text,
+    )
 
 
 def _concise_frame_description(description: str, *, max_words: int = 18) -> str:
@@ -1127,13 +1159,12 @@ def summarize_observations(
     """Summarize indexed frames and native-video temporal events."""
     client = genai.Client(api_key=api_key)
     context = "\n".join(
-        f"{frame.get('video_timestamp', frame['timestamp'][11:19])} | "
-        f"{frame.get('description', '')}"
+        f"{_frame_video_timestamp(frame)} | {frame.get('description', '')}"
         for frame in frames
     )
     event_context = "\n".join(
-        f"{event.get('first_observed_timestamp')}–"
-        f"{event.get('last_observed_timestamp')} | "
+        f"{_format_video_timestamp(event.get('first_observed_timestamp'))}–"
+        f"{_format_video_timestamp(event.get('last_observed_timestamp'))} | "
         f"{event.get('classification', 'normal')} | "
         f"{event.get('object_category')} | {event.get('description')}"
         for event in events or []
@@ -1142,8 +1173,9 @@ def summarize_observations(
         model=model_name or MODEL_NAME,
         input=(
             "Write exactly one concise sentence summarizing this native-video "
-            "analysis and its timestamped indexed observations. State only what "
-            "the evidence supports; do not identify people or infer intent.\n\n"
+            "analysis and its timestamped indexed observations. Format video times "
+            "as MM:SS without milliseconds. State only what the evidence supports; "
+            "do not identify people or infer intent.\n\n"
             f"Temporal events:\n{event_context or 'None identified'}\n\n"
             f"Indexed observations:\n{context}"
         ),
@@ -1151,7 +1183,7 @@ def summarize_observations(
     )
     if not response.output_text:
         raise ValueError("Gemini returned no summary.")
-    return response.output_text.strip()
+    return _normalize_video_timecodes(response.output_text.strip())
 
 
 def answer_with_context(
@@ -1166,7 +1198,7 @@ def answer_with_context(
     client = genai.Client(api_key=api_key)
     context = "\n".join(
         f"Sample {frame.get('frame_id', 'unknown')} at video offset "
-        f"{frame.get('video_timestamp', 'unknown')} | "
+        f"{_frame_video_timestamp(frame)} | "
         f"Objects: {', '.join(frame.get('objects', [])) or 'none'} | "
         f"Visual zone: {frame.get('visual_location', 'unknown')} | "
         f"Simulated telemetry: {frame.get('altitude_m', 'unknown')} m, "
@@ -1176,8 +1208,8 @@ def answer_with_context(
         for frame in frames
     )
     event_context = "\n".join(
-        f"{event.get('first_observed_timestamp')}–"
-        f"{event.get('last_observed_timestamp')} | "
+        f"{_format_video_timestamp(event.get('first_observed_timestamp'))}–"
+        f"{_format_video_timestamp(event.get('last_observed_timestamp'))} | "
         f"{event.get('classification', 'normal')} | "
         f"{event.get('object_category')} | {event.get('description')} | "
         f"Confidence: {event.get('confidence')} | "
@@ -1197,8 +1229,9 @@ def answer_with_context(
             "answer direct and brief. Do not add unsolicited caveats, unknowns, "
             "confidence scores, normal/alert labels, simulated telemetry, unrelated "
             "events or time ranges, or explanations of the analysis process. Include "
-            "those details only if asked or needed to avoid a false claim. For time "
-            "questions, list only the relevant event time or interval; do not imply "
+            "those details only if asked or needed to avoid a false claim. Format "
+            "video times as MM:SS without milliseconds. For time questions, list "
+            "only the relevant event time or interval; do not imply "
             "continuous activity between supporting observations. If the records "
             "do not specify the requested fact, say briefly: Not specified. "
             "Do not identify people or infer intent.\n\n"
@@ -1209,7 +1242,7 @@ def answer_with_context(
     )
     if not response.output_text:
         raise ValueError("Gemini returned no answer.")
-    return response.output_text.strip()
+    return _normalize_video_timecodes(response.output_text.strip())
 
 
 def deterministic_answer(question: str, frames: list[dict[str, Any]]) -> str:

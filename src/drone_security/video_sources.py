@@ -33,6 +33,35 @@ def get_anomaly_videos_root() -> Path:
     )
 
 
+def get_sample_videos_root() -> Path:
+    return Path(__file__).resolve().parents[2] / "sample_videos"
+
+
+def list_sample_videos(root: Path | str) -> tuple[AnomalyVideo, ...]:
+    """List standalone videos from the repository sample folder."""
+    sample_root = Path(root).expanduser()
+    if not sample_root.is_dir():
+        raise ValueError(f"Sample video folder was not found: {sample_root}.")
+
+    paths = sorted(
+        (
+            path
+            for path in sample_root.iterdir()
+            if path.is_file() and path.suffix.casefold() in SUPPORTED_VIDEO_SUFFIXES
+        ),
+        key=lambda path: path.name.casefold(),
+    )
+    return tuple(
+        AnomalyVideo(
+            source_id=path.name,
+            category="Samples",
+            filename=path.name,
+            path=path,
+        )
+        for path in paths
+    )
+
+
 def list_anomaly_videos(root: Path | str) -> tuple[AnomalyVideo, ...]:
     """List supported video files directly within category folders."""
     dataset_root = Path(root).expanduser()

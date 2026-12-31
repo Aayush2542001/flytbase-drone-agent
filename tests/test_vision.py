@@ -193,7 +193,7 @@ def test_gemini_frame_results_are_normalized_without_live_api_call(monkeypatch):
     assert len(observations) == 1
     assert observations[0]["frame_id"] == "UPLOAD-001"
     assert observations[0]["offset_seconds"] == 4.5
-    assert observations[0]["video_timestamp"] == "00:00:04.500"
+    assert observations[0]["video_timestamp"] == "00:04"
     assert observations[0]["objects"] == ["person", "vehicle"]
     assert observations[0]["confidence"] == 0.87
     assert observations[0]["thumbnail"] == b"sample-frame"
@@ -315,12 +315,19 @@ def test_summary_and_follow_up_use_interactions_without_storing(monkeypatch):
         }
     ]
 
-    assert vision.summarize_observations(frames, "test-key") == (
+    events = [
+        {
+            "first_observed_timestamp": "00:00:02.000",
+            "last_observed_timestamp": "00:00:05.500",
+            "description": "A person enters the area.",
+        }
+    ]
+    assert vision.summarize_observations(frames, "test-key", events=events) == (
         "A person is visible in sampled frames."
     )
-    assert vision.answer_with_context("What is visible?", frames, "test-key") == (
-        "A person is visible in sampled frames."
-    )
+    assert vision.answer_with_context(
+        "What is visible?", frames, "test-key", events=events
+    ) == "A person is visible in sampled frames."
     assert len(calls) == 2
     assert all(call["model"] == vision.MODEL_NAME for call in calls)
     assert all(call["store"] is False for call in calls)
@@ -328,9 +335,41 @@ def test_summary_and_follow_up_use_interactions_without_storing(monkeypatch):
     assert "Answer only what the user asks" in follow_up_prompt
     assert "Do not add unsolicited caveats" in follow_up_prompt
     assert "do not imply continuous activity" in follow_up_prompt.lower()
-    assert "FRAME-001 at video offset 00:00:02.000" in follow_up_prompt
+    assert "FRAME-001 at video offset 00:02" in follow_up_prompt
+    assert "00:02–00:05 | normal | None | A person enters the area." in (
+        follow_up_prompt
+    )
+    assert ".000" not in follow_up_prompt
+    assert "Format video times as MM:SS without milliseconds." in follow_up_prompt
     assert "Do not infer presence, absence, movement, or activity at unsampled" in (
         follow_up_prompt
+    )
+
+
+def test_follow_up_formats_generated_video_timestamps(monkeypatch):
+    class FakeInteractions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(
+                output_text=(
+                    "A person appears at 00:00:25.000; simulated clock "
+                    "2026-12-31T12:00:25.000."
+                )
+            )
+
+    monkeypatch.setattr(
+        vision.genai,
+        "Client",
+        lambda api_key: SimpleNamespace(interactions=FakeInteractions()),
+    )
+
+    answer = vision.answer_with_context(
+        "When does the person appear?",
+        [{"video_timestamp": "00:00:25.000", "offset_seconds": 25.0}],
+        "test-key",
+    )
+
+    assert answer == (
+        "A person appears at 00:25; simulated clock 2026-12-31T12:00:25.000."
     )
 
 
@@ -494,7 +533,7 @@ def test_native_video_upload_waits_analyzes_temporally_and_deletes_remote_file(
     assert request["store"] is True
     assert len(analysis["events"]) == 1
     assert analysis["summary"] == "A person is visible entering the monitored area."
-    assert analysis["events"][0]["first_observed_timestamp"] == "00:00:02.000"
+    assert analysis["events"][0]["first_observed_timestamp"] == "00:02"
     assert analysis["events"][0]["classification"] == "normal"
     assert analysis["events"][0]["supporting_offsets_seconds"] == [2.0, 5.0, 7.0]
 
@@ -619,7 +658,7 @@ def test_regular_index_samples_exist_even_when_no_events_are_detected():
         "summary": "No distinct activity is visible.",
         "events": [],
     }
-    assert vision.regular_sample_offsets(12.5) == [0.0, 5.0, 10.0]
+    assert vision.regular_sample_offsets(12.5) == [0.0, 10.0]
     samples = [
         {
             "offset_seconds": 0.0,
@@ -631,7 +670,7 @@ def test_regular_index_samples_exist_even_when_no_events_are_detected():
             "thumbnail": b"thumb0",
         },
         {
-            "offset_seconds": 5.0,
+            "offset_seconds": 10.0,
             "video_timestamp": "00:00:05.000",
             "description": "The area remains visible.",
             "objects": [],
@@ -645,7 +684,7 @@ def test_regular_index_samples_exist_even_when_no_events_are_detected():
 
     assert len(frames) == 2
     assert frames[0]["event_ids"] == []
-    assert frames[0]["video_timestamp"] == "00:00:00.000"
+    assert frames[0]["video_timestamp"] == "00:00"
     assert frames[0]["thumbnail"] == b"thumb0"
     assert frames[0]["objects"] == ["gate"]
     assert frames[1]["description"] == "The area remains visible."
@@ -654,7 +693,7 @@ def test_regular_index_samples_exist_even_when_no_events_are_detected():
 @pytest.mark.parametrize(
     ("duration", "interval", "expected"),
     [
-        (12.0, 5.0, [0.0, 5.0, 10.0]),
+        (22.0, 10.0, [0.0, 10.0, 20.0]),
         (3.0, 1.0, [0.0, 1.0, 2.0]),
         (2.5, 1.0, [0.0, 1.0, 2.0]),
         (0.5, 1.0, [0.0]),
@@ -675,7 +714,7 @@ def test_regular_sample_offsets_reject_invalid_values(duration, interval):
 
 def test_event_frame_association_and_telemetry_are_labeled_simulated():
     payload = vision.parse_video_analysis(
-        json.dumps(video_analysis_payload()), duration_seconds=12
+        json.dumps(video_analysis_payload()), duration_seconds=22
     )
     samples = [
         {
@@ -686,7 +725,7 @@ def test_event_frame_association_and_telemetry_are_labeled_simulated():
             "confidence": 0.8,
             "thumbnail": f"thumb{offset}".encode(),
         }
-        for offset in vision.regular_sample_offsets(12)
+        for offset in vision.regular_sample_offsets(22)
     ]
     frames = vision.create_indexed_frames(samples)
     from datetime import datetime
@@ -697,12 +736,9 @@ def test_event_frame_association_and_telemetry_are_labeled_simulated():
     frames = vision.associate_events_to_frames(payload["events"], frames)
     events = vision.correlate_events_with_telemetry(payload["events"], frames)
 
-    assert frames[1]["event_ids"] == ["EV-1"]
+    assert frames[0]["event_ids"] == ["EV-1"]
     assert frames[-1]["event_ids"] == []
-    assert events[0]["associated_frame_ids"] == [
-        "FRAME-001",
-        "FRAME-002",
-    ]
+    assert events[0]["associated_frame_ids"] == ["FRAME-001"]
     assert events[0]["simulated_telemetry"][0]["source"] == "Simulated"
     assert events[0]["simulated_telemetry"][0]["simulated_location"] == (
         "Docked camera"

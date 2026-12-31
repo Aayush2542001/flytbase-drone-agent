@@ -4,16 +4,32 @@ from threading import Event
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from src.drone_security import dcsass, video_sources, vision
+from src.drone_security import video_sources, vision
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def select_dcsass_recording(app, sample):
+def select_sample_video(app, sample):
     app.radio[0].set_value("Browse video collections").run()
-    app.selectbox[1].set_value(sample.category).run()
-    app.text_input[0].set_value(sample.filename).run()
-    app.selectbox[2].set_value(sample.filename).run()
+    app.selectbox[0].set_value(sample.filename).run()
+
+
+def sample_video(filename):
+    return video_sources.AnomalyVideo(
+        source_id=filename,
+        category="Samples",
+        filename=filename,
+        path=PROJECT_ROOT / "sample_videos" / filename,
+    )
+
+
+def mock_sample_video_catalog(monkeypatch, sample):
+    monkeypatch.setattr(
+        video_sources, "get_sample_videos_root", lambda: sample.path.parent
+    )
+    monkeypatch.setattr(
+        video_sources, "list_sample_videos", lambda _root: (sample,)
+    )
 
 
 def test_computer_video_picker_is_the_default_source():
@@ -146,128 +162,48 @@ def test_selected_file_is_prepared_and_analyzed(monkeypatch):
     assert len(app.file_uploader) == 1
 
 
-def test_video_browser_filters_dcsass_recordings_and_combines_selected_group(
-    monkeypatch,
-):
+def test_sample_video_browser_lists_only_files_in_sample_folder(monkeypatch, tmp_path):
     st.cache_data.clear()
-    sample = dcsass.DcsassVideo(
-        source_id="Abuse/Abuse001_x264.mp4",
-        label="Abuse · Abuse001_x264.mp4",
-        category="Abuse",
-        filename="Abuse001_x264.mp4",
-        group_path=Path("/dataset/Abuse/Abuse001_x264.mp4"),
-        parts=(
-            Path("/dataset/Abuse/Abuse001_x264.mp4/Abuse001_x264_0.mp4"),
-            Path("/dataset/Abuse/Abuse001_x264.mp4/Abuse001_x264_1.mp4"),
-        ),
-    )
-    combined_videos = []
-    monkeypatch.setattr(dcsass, "list_dcsass_videos", lambda _root: (sample,))
-    monkeypatch.setattr(
-        dcsass,
-        "combine_dcsass_video",
-        lambda selected, *, max_duration_seconds: (
-            combined_videos.append((selected, max_duration_seconds)) or b"combined-mp4"
-        ),
-    )
-    monkeypatch.setattr(vision, "create_browser_preview", lambda *_args: b"preview")
-
-    app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
-    app.radio[0].set_value("Browse video collections").run()
-
-    assert not app.exception
-    assert app.selectbox[0].options == [
-        "DCSASS Dataset",
-        "Anomaly Videos Part 3",
-    ]
-    assert app.selectbox[1].options == ["Abuse"]
-    assert app.selectbox[2].disabled
-    assert app.button[0].label == "Analyze"
-    assert app.button[0].disabled
-    assert not app.file_uploader
-    assert combined_videos == []
-
-    app.text_input[0].set_value("Abuse001").run()
-    assert app.selectbox[2].options == [
-        "Type a filename to search",
-        sample.filename,
-    ]
-    app.selectbox[2].set_value(sample.filename).run()
-
-    assert not app.exception
-    assert not app.button[0].disabled
-    assert combined_videos == [(sample, 60)]
-
-
-def test_anomaly_part_three_is_browsable_by_category_and_filename(monkeypatch):
-    st.cache_data.clear()
-    sample = video_sources.AnomalyVideo(
-        source_id="RoadAccidents/RoadAccidents032_x264.mp4",
-        category="RoadAccidents",
-        filename="RoadAccidents032_x264.mp4",
-        path=Path("/dataset/Anomaly-Videos-Part-3/RoadAccidents/RoadAccidents032_x264.mp4"),
-    )
-    other = video_sources.AnomalyVideo(
-        source_id="RoadAccidents/RoadAccidents033_x264.mp4",
-        category="RoadAccidents",
-        filename="RoadAccidents033_x264.mp4",
-        path=Path("/dataset/Anomaly-Videos-Part-3/RoadAccidents/RoadAccidents033_x264.mp4"),
-    )
+    sample_path = tmp_path / "sample-incident.mp4"
+    sample_path.touch()
+    (tmp_path / "sample-vehicle.mp4").touch()
     loaded_videos = []
-    monkeypatch.setattr(dcsass, "list_dcsass_videos", lambda _root: ())
-    monkeypatch.setattr(
-        video_sources,
-        "get_anomaly_videos_root",
-        lambda: Path("/dataset/Anomaly-Videos-Part-3"),
-    )
-    monkeypatch.setattr(
-        video_sources,
-        "list_anomaly_videos",
-        lambda _root: (sample, other),
-    )
+    monkeypatch.setattr(video_sources, "get_sample_videos_root", lambda: tmp_path)
     monkeypatch.setattr(
         video_sources,
         "load_anomaly_video",
         lambda selected, *, max_duration_seconds: (
-            loaded_videos.append((selected, max_duration_seconds)) or b"anomaly-mp4"
+            loaded_videos.append((selected, max_duration_seconds)) or b"sample-mp4"
         ),
     )
     monkeypatch.setattr(vision, "create_browser_preview", lambda *_args: b"preview")
 
     app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
     app.radio[0].set_value("Browse video collections").run()
-    app.selectbox[0].set_value("Anomaly Videos Part 3").run()
 
     assert not app.exception
-    assert app.selectbox[1].options == ["RoadAccidents"]
-    assert app.selectbox[2].disabled
-
-    app.text_input[0].set_value("032").run()
-    assert app.selectbox[2].options == [
-        "Type a filename to search",
-        sample.filename,
+    assert len(app.selectbox) == 1
+    assert app.selectbox[0].label == "Sample video"
+    assert app.selectbox[0].options == [
+        "Select a sample video",
+        "sample-incident.mp4",
+        "sample-vehicle.mp4",
     ]
-    app.selectbox[2].set_value(sample.filename).run()
+    assert not app.text_input
+    app.selectbox[0].set_value("sample-incident.mp4").run()
 
     assert not app.exception
     assert not app.button[0].disabled
-    assert loaded_videos == [(sample, 60)]
+    assert loaded_videos[0][1] == 60
 
 
 def test_video_remains_visible_after_analysis_button_is_clicked(monkeypatch):
     st.cache_data.clear()
-    sample = dcsass.DcsassVideo(
-        source_id="Abuse/Abuse001_x264.mp4",
-        label="Abuse · Abuse001_x264.mp4",
-        category="Abuse",
-        filename="Abuse001_x264.mp4",
-        group_path=Path("/dataset/Abuse/Abuse001_x264.mp4"),
-        parts=(),
-    )
-    monkeypatch.setattr(dcsass, "list_dcsass_videos", lambda _root: (sample,))
+    sample = sample_video("Abuse001_x264.mp4")
+    mock_sample_video_catalog(monkeypatch, sample)
     monkeypatch.setattr(
-        dcsass,
-        "combine_dcsass_video",
+        video_sources,
+        "load_anomaly_video",
         lambda _sample, **_kwargs: b"combined",
     )
     monkeypatch.setattr(vision, "create_browser_preview", lambda *_args: b"preview")
@@ -306,7 +242,7 @@ def test_video_remains_visible_after_analysis_button_is_clicked(monkeypatch):
     monkeypatch.setattr(st, "secrets", {"GEMINI_API_KEY": "test-key"})
 
     app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
-    select_dcsass_recording(app, sample)
+    select_sample_video(app, sample)
     assert len(app.get("video")) == 1
 
     app.button[0].click().run()
@@ -324,18 +260,11 @@ def test_results_show_timed_log_alert_rows_and_answer_from_indexed_frames(
     monkeypatch,
 ):
     st.cache_data.clear()
-    sample = dcsass.DcsassVideo(
-        source_id="Abuse/Abuse001_x264.mp4",
-        label="Abuse · Abuse001_x264.mp4",
-        category="Abuse",
-        filename="Abuse001_x264.mp4",
-        group_path=Path("/dataset/Abuse/Abuse001_x264.mp4"),
-        parts=(),
-    )
-    monkeypatch.setattr(dcsass, "list_dcsass_videos", lambda _root: (sample,))
+    sample = sample_video("Abuse001_x264.mp4")
+    mock_sample_video_catalog(monkeypatch, sample)
     monkeypatch.setattr(
-        dcsass,
-        "combine_dcsass_video",
+        video_sources,
+        "load_anomaly_video",
         lambda _sample, **_kwargs: b"combined",
     )
     monkeypatch.setattr(vision, "create_browser_preview", lambda *_args: b"preview")
@@ -356,7 +285,7 @@ def test_results_show_timed_log_alert_rows_and_answer_from_indexed_frames(
 
     monkeypatch.setattr(vision, "answer_with_context", fake_answer)
     app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
-    select_dcsass_recording(app, sample)
+    select_sample_video(app, sample)
 
     frame = {
         "frame_id": "FRAME-001",
@@ -397,7 +326,7 @@ def test_results_show_timed_log_alert_rows_and_answer_from_indexed_frames(
         "associated_frame_ids": ["FRAME-001"],
         "simulated_telemetry": [],
     }
-    source_key = f"dcsass:first-60s:{sample.source_id}"
+    source_key = f"sample:first-60s:{sample.source_id}"
     app.session_state["active_analysis_source_key"] = source_key
     app.session_state["active_frames"] = [frame]
     app.session_state["active_events"] = [event]
@@ -447,13 +376,13 @@ def test_results_show_timed_log_alert_rows_and_answer_from_indexed_frames(
     assert "00:02" in rendered_markdown
     assert "person" in rendered_markdown
     assert "A person enters the area." in rendered_markdown
-    next(button for button in app.button if button.label == "View").click().run()
+    next(button for button in app.button if button.label == " ").click().run()
     assert not app.exception
     assert "No thumbnail is available for this sample." in [
         item.value for item in app.info
     ]
     assert not app.warning
-    assert len(app.text_input) == 2
+    assert len(app.text_input) == 1
     assert "Ask about video" in [item.value for item in app.subheader]
     assert "Ask about the indexed video" not in [
         item.value for item in app.subheader
@@ -474,7 +403,7 @@ def test_results_show_timed_log_alert_rows_and_answer_from_indexed_frames(
     assert "background-color: #dbeafe" in table_styles
     assert all(f"row0_col{column}" in table_styles for column in range(6))
 
-    app.text_input[1].set_value("What is visible at 00:00:02?")
+    app.text_input[0].set_value("What is visible at 00:00:02?")
     app.button[-1].click().run()
 
     assert not app.exception

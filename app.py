@@ -12,7 +12,7 @@ import pandas as pd
 import streamlit as st
 from google.genai.errors import APIError
 
-from src.drone_security import dcsass, video_sources
+from src.drone_security import video_sources
 from src.drone_security.alerts import is_gemini_alert
 from src.drone_security.index import FrameIndex
 from src.drone_security.simulator import simulate_telemetry
@@ -39,9 +39,7 @@ st.set_page_config(
     layout="wide",
 )
 
-CHOOSE_VIDEO_ID = "Type a filename to search"
-DCSASS_COLLECTION = "DCSASS Dataset"
-ANOMALY_COLLECTION = "Anomaly Videos Part 3"
+CHOOSE_SAMPLE_ID = "Select a sample video"
 MAX_VIDEO_DURATION_SECONDS = 60
 
 st.markdown(
@@ -114,16 +112,11 @@ def build_interval_frame_index(
     return visual_frames
 
 
-@st.cache_data(ttl=60, show_spinner="Loading DCSASS video list…")
-def get_dcsass_video_catalog(dataset_root: str) -> tuple[dcsass.DcsassVideo, ...]:
-    return dcsass.list_dcsass_videos(dataset_root)
-
-
-@st.cache_data(ttl=60, show_spinner="Loading anomaly video list…")
-def get_anomaly_video_catalog(
+@st.cache_data(ttl=60, show_spinner="Loading sample video list…")
+def get_sample_video_catalog(
     dataset_root: str,
 ) -> tuple[video_sources.AnomalyVideo, ...]:
-    return video_sources.list_anomaly_videos(dataset_root)
+    return video_sources.list_sample_videos(dataset_root)
 
 
 def initialize_session() -> None:
@@ -153,7 +146,17 @@ def initialize_session() -> None:
 def render_frame_image(frame: dict[str, Any]) -> None:
     thumbnail = frame.get("thumbnail")
     if thumbnail:
-        st.image(thumbnail, width="stretch")
+        st.image(thumbnail, width=360)
+
+
+@st.dialog("Sampled frame", width="small")
+def show_frame_preview_dialog(frame: dict[str, Any]) -> None:
+    st.caption(frame.get("video_timestamp", "Timestamp unavailable"))
+    render_frame_image(frame)
+    if not frame.get("thumbnail"):
+        st.info("No thumbnail is available for this sample.")
+    if frame.get("description"):
+        st.write(frame["description"])
 
 
 def get_cached_video_source(
@@ -227,8 +230,8 @@ def video_source_panel() -> None:
                     type=["mp4", "avi", "mpg", "mpeg"],
                     accept_multiple_files=False,
                     help=(
-                        "Choose a standalone video file. For segmented DCSASS "
-                        "recordings, use Browse video collections."
+                        "Choose a standalone video file. Bundled samples are "
+                        "available under Browse video collections."
                     ),
                     key="video_file_picker",
                     on_change=store_selected_video,
@@ -272,89 +275,44 @@ def video_source_panel() -> None:
         else:
             st.session_state.video_source_cache = None
     else:
-        source_column, category_column, search_column, video_column, analyze_column = (
-            st.columns([1.4, 1.15, 1.7, 2.2, 0.8])
-        )
-        with source_column:
-            collection = st.selectbox(
-                "Video collection",
-                [DCSASS_COLLECTION, ANOMALY_COLLECTION],
-                key="video_collection",
-            )
+        video_column, analyze_column = st.columns([5, 1])
         try:
-            if collection == DCSASS_COLLECTION:
-                dataset_root = dcsass.get_dataset_root()
-                catalog = get_dcsass_video_catalog(str(dataset_root))
-            else:
-                dataset_root = video_sources.get_anomaly_videos_root()
-                catalog = get_anomaly_video_catalog(str(dataset_root))
+            dataset_root = video_sources.get_sample_videos_root()
+            catalog = get_sample_video_catalog(str(dataset_root))
         except ValueError as exc:
             catalog = ()
-            st.error(f"{collection} folder unavailable: {exc}")
+            st.error(f"Sample video folder unavailable: {exc}")
 
-        categories = sorted({video.category for video in catalog}, key=str.casefold)
-        category_options = categories or ["No folders found"]
-        with category_column:
-            category = st.selectbox(
-                "Folder",
-                category_options,
-                disabled=not categories,
-                key=f"video_category:{collection}",
+        if not catalog:
+            st.info(
+                "Add supported video files directly to the "
+                "sample_videos folder to make them available here."
             )
-        category_videos = [
-            video for video in catalog if video.category == category
-        ]
-        with search_column:
-            filename_query = st.text_input(
-                "Find a recording",
-                placeholder="Search by filename",
-                key=f"video_search:{collection}:{category}",
-            ).strip().casefold()
-        matching_videos = [
-            video
-            for video in category_videos
-            if filename_query and filename_query in video.filename.casefold()
-        ]
-        videos_by_filename = {video.filename: video for video in matching_videos}
-        video_options = [CHOOSE_VIDEO_ID, *videos_by_filename]
+
+        videos_by_filename = {video.filename: video for video in catalog}
+        video_options = [CHOOSE_SAMPLE_ID, *videos_by_filename]
         with video_column:
             choice = st.selectbox(
-                "Recording",
+                "Sample video",
                 video_options,
-                disabled=not filename_query or not matching_videos,
-                key=f"video_selection:{collection}:{category}",
+                disabled=not catalog,
+                key="sample_video_selection",
             )
-
-        if filename_query and not matching_videos and categories:
-            st.caption("No recordings match that filename in this folder.")
-
         selected_video = videos_by_filename.get(choice)
         if selected_video is not None:
             source_name = selected_video.filename
-            source_type = (
-                "dcsass"
-                if collection == DCSASS_COLLECTION
-                else "anomaly"
-            )
             source_key = (
-                f"{source_type}:first-{MAX_VIDEO_DURATION_SECONDS}s:"
+                f"sample:first-{MAX_VIDEO_DURATION_SECONDS}s:"
                 f"{selected_video.source_id}"
             )
             try:
-                if isinstance(selected_video, dcsass.DcsassVideo):
-                    load_video = lambda: dcsass.combine_dcsass_video(
-                        selected_video,
-                        max_duration_seconds=MAX_VIDEO_DURATION_SECONDS,
-                    )
-                else:
-                    load_video = lambda: video_sources.load_anomaly_video(
-                        selected_video,
-                        max_duration_seconds=MAX_VIDEO_DURATION_SECONDS,
-                    )
                 video_bytes, preview_bytes = get_cached_video_source(
                     source_key,
                     source_name,
-                    load_video,
+                    lambda: video_sources.load_anomaly_video(
+                        selected_video,
+                        max_duration_seconds=MAX_VIDEO_DURATION_SECONDS,
+                    ),
                 )
             except (OSError, ValueError, TimeoutError) as exc:
                 st.error(f"Could not prepare the selected video: {exc}")
@@ -593,8 +551,6 @@ def render_frame_index_table(
     ):
         column.markdown(f"**{heading}**")
 
-    selected_frame_key = f"selected_frame_view:{source_key}"
-    selected_frame_id = st.session_state.get(selected_frame_key)
     for index, frame in enumerate(frames, start=1):
         columns = st.columns([0.55, 0.9, 1.05, 3.8, 0.65])
         columns[0].write(index)
@@ -606,33 +562,17 @@ def render_frame_index_table(
         columns[3].write(frame.get("description") or "No description available.")
         frame_id = str(frame.get("frame_id", index))
         if columns[4].button(
-            "View",
+            " ",
+            icon=":material/visibility:",
+            help="View sampled frame",
             key=f"view_frame:{source_key}:{frame_id}",
-            use_container_width=True,
+            type="tertiary",
+            width="content",
+            size="small",
         ):
-            selected_frame_id = (
-                None if selected_frame_id == frame_id else frame_id
-            )
-            st.session_state[selected_frame_key] = selected_frame_id
+            show_frame_preview_dialog(frame)
         if index < len(frames):
             st.divider()
-
-    selected_frame = next(
-        (
-            frame
-            for frame in frames
-            if str(frame.get("frame_id", "")) == selected_frame_id
-        ),
-        None,
-    )
-    if selected_frame:
-        with st.container(border=True):
-            st.markdown(
-                f"**Frame at {selected_frame.get('video_timestamp', 'unknown')}**"
-            )
-            render_frame_image(selected_frame)
-            if not selected_frame.get("thumbnail"):
-                st.info("No thumbnail is available for this sample.")
 
 
 def render_activity_log(source_key: str) -> float | None:
