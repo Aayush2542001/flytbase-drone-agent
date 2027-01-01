@@ -513,7 +513,9 @@ def _create_video_interaction(
         "object_category, concise description, "
         "first/last observed offsets in seconds, estimated visible duration in seconds, "
         "location_zone, evidence observations, confidence 0..1, and supporting video "
-        "offsets in seconds. Provide one to three supporting timestamps per event. "
+        "offsets in seconds. Estimated duration must not exceed the interval between "
+        "the first and last observed timestamps; do not count gaps as continuous "
+        "activity. Provide one to three supporting timestamps per event. "
         "Classify every event as either normal or alert. Use alert only for a "
         "clearly visible, security-relevant incident, including the directly "
         "observed actions above, crossing into a clearly identifiable restricted "
@@ -795,10 +797,13 @@ def parse_video_analysis(output_text: str, duration_seconds: float) -> dict[str,
             event.get("estimated_duration_seconds"),
             f"estimated duration for event {index}",
         )
-        if duration_estimate < 0 or duration_estimate > duration_seconds:
+        if duration_estimate < 0:
             raise ValueError(
                 f"Gemini returned an impossible duration for event {index}."
             )
+        observed_interval = end - start
+        if duration_estimate > observed_interval:
+            duration_estimate = observed_interval
         normalized_events.append(
             {
                 "event_id": event_id,

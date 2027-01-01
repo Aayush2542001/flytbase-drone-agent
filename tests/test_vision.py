@@ -423,6 +423,26 @@ def test_gemini_alert_classification_is_preserved_and_invalid_value_defaults_nor
     assert "treated as normal" in normal_analysis["warnings"][0]
 
 
+def test_event_duration_is_limited_to_observed_interval_without_warning():
+    payload = video_analysis_payload()
+    payload["events"].append(
+        {
+            **payload["events"][0],
+            "event_id": "EV-2",
+            "first_observed_seconds": 8.2,
+            "last_observed_seconds": 9.1,
+            "estimated_duration_seconds": 120,
+            "supporting_timestamps_seconds": [8.2, 9.1],
+        }
+    )
+
+    analysis = vision.parse_video_analysis(json.dumps(payload), duration_seconds=10)
+
+    assert analysis["events"][0]["estimated_duration_seconds"] == 5
+    assert analysis["events"][1]["estimated_duration_seconds"] == pytest.approx(0.9)
+    assert "warnings" not in analysis
+
+
 @pytest.mark.parametrize(
     ("filename", "expected_mime"),
     [
